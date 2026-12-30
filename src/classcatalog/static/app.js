@@ -402,7 +402,7 @@ function sectionFavoriteKey(section) {
 }
 
 function favoriteSections() {
-  return Object.values(readFavorites()).filter((section) => section && section.course_code && section.schedule_number && !isHiddenFavoriteSection(section));
+  return Object.values(readFavorites()).filter((section) => section && section.course_code && section.schedule_number && isActiveCatalogTerm(section.term) && !isHiddenFavoriteSection(section));
 }
 
 function isFavorite(section) {
@@ -474,7 +474,7 @@ let savedSeatInterestPending = false;
 
 function savedSeatSectionKeys() {
   const preferred = String(state.seatRefreshStatus?.preferred_term || state.selectedTerm || "");
-  const sections = [...favoriteSections(), ...Object.values(readSchedule()).filter(Boolean)];
+  const sections = [...favoriteSections(), ...Object.values(readSchedule()).filter((section) => section && isActiveCatalogTerm(section.term))];
   sections.sort((left, right) =>
     Number(String(right.term) === preferred) - Number(String(left.term) === preferred));
   const keys = sections.flatMap((section) => [
@@ -824,7 +824,7 @@ function syncScheduleTermSelect() {
 
 function scheduledSections(term = selectedScheduleTerm()) {
   return Object.values(readSchedule())
-    .filter((section) => section && section.course_code && section.schedule_number)
+    .filter((section) => section && section.course_code && section.schedule_number && isActiveCatalogTerm(section.term))
     .filter((section) => !term || String(section.term || "").trim() === term);
 }
 
@@ -2059,7 +2059,20 @@ function academicTermKey(term) {
   return Number(match[2]) * 10 + seasonOrder[match[1]];
 }
 
+// CLASSCATALOG_SPRING_2027_ROLLOVER_V1: presentation order only.
+function catalogDisplayTerms(terms) {
+  const available = [...new Set(Array.isArray(terms) ? terms : [])];
+  const preferred = ["Spring 2027", "Winter 2027", "Summer 2027"];
+  return [...preferred.filter((term) => available.includes(term)),
+    ...available.filter((term) => !preferred.includes(term))];
+}
+
+function isActiveCatalogTerm(term) {
+  return Array.isArray(state.options?.terms) && state.options.terms.includes(String(term || "").trim());
+}
+
 function currentAcademicTerm(terms, now = new Date()) {
+  if (terms.includes("Spring 2027")) return "Spring 2027";
   const year = now.getFullYear();
   const month = now.getMonth() + 1;
   const season = month <= 5 ? "Spring" : month <= 7 ? "Summer" : "Fall";
@@ -2101,8 +2114,8 @@ function selectCampusForTerm(term) {
 }
 
 function populateOptions(options) {
-  state.options = options;
-  const terms = Array.isArray(options.terms) ? options.terms : [];
+  const terms = catalogDisplayTerms(options.terms);
+  state.options = { ...options, terms };
   if (!terms.includes(state.selectedTerm)) {
     state.selectedTerm = currentAcademicTerm(terms);
   }
@@ -4615,6 +4628,8 @@ async function boot() {
     }),
   ]);
   populateOptions(options);
+  updateFavoritesCount();
+  if (window.location.hash === "#favorites") renderFavoritesPage();
   setupScheduleDrawer();
   setupInboxDrawer();
   await loadAnnouncements();
