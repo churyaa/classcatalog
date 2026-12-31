@@ -71,6 +71,7 @@ SEAT_INVENTORY_MISMATCH_COOLDOWN_SECONDS = 1800.0
 SEAT_INVENTORY_MISMATCH_COOLDOWN_MAX_SECONDS = 21600.0
 # Allow at most one expensive empty-page fresh-subject recovery every two minutes.
 SEAT_EMPTY_GRID_RECOVERY_GLOBAL_INTERVAL_SECONDS = 120.0
+SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS = 60.0
 # Bound expensive per-section PeopleSoft modal requests on linked options.
 MAX_LINKED_SEAT_MODAL_LOOKUPS_PER_SOURCE = 4
 
@@ -501,6 +502,7 @@ class SeatRefreshService:
         # One temporary hint per observed inventory context; memory only.
         self._incomplete_reuse_until: dict[tuple[str, str, str], float] = {}
         self._seat_failure_costs: deque[tuple[float, str, float]] = deque(maxlen=2000)
+        self._recent_fresh_subject = None  # one worker-local negative hint
         self._worker_context_affinity: tuple[str, str, str] | None = None
         self._routine_batch_context: tuple[str, str, str] | None = None
         self._routine_batch_count = 0
@@ -1283,6 +1285,7 @@ class SeatRefreshService:
                 "course_offering_not_unique_or_missing", "unsafe_fresh_detail_url",
                 "fresh_detail_still_empty", "fresh_detail_not_verified", "invalid_recovered_info_url",
                 "recovery_budget_exceeded", "fresh_recovery_failed",
+                "recent_subject_capped", "recent_subject_offering_not_unique_or_missing",
             }:
                 return "empty_grid:" + status
             return "empty_grid:other"
@@ -1477,6 +1480,7 @@ class SeatRefreshService:
         A failed/incomplete/wrong-target search never reaches a seat update.
         """
         term, strm, subject = context
+        self._recent_fresh_subject = None
         preparation_started = time.monotonic()
         fresh_phase = "fresh"
         if can_reuse:
@@ -1551,7 +1555,7 @@ class SeatRefreshService:
         with self._lock:
             self._subject_reuse_guard.fresh()
         try:
-            client.rehydrate_subject_context(term=term, term_code=strm, subject=subject)
+            fresh_pages = client.rehydrate_subject_context(term=term, term_code=strm, subject=subject)
         except Exception as exc:
             self._record_subject_context_diagnostic(fresh_phase, False, fresh_started)
             self._record_subject_context_diagnostic("failed_preparation", False, preparation_started)
@@ -1560,6 +1564,8 @@ class SeatRefreshService:
                 term, subject, fresh_phase, type(exc).__name__,
             )
             raise
+        self._recent_fresh_subject = (client, context, getattr(client, "public_session_generation", None),
+                                      time.monotonic(), fresh_pages)
         self._record_subject_context_diagnostic(fresh_phase, True, fresh_started)
         return False
 
@@ -1572,6 +1578,7 @@ class SeatRefreshService:
         while not self._stop.is_set():
             try:
                 with self._session_factory() as client:
+                    self._recent_fresh_subject = None
                     client.bootstrap()
                     active_context: tuple[str, str, str] | None = None
                     healthy_session = False
@@ -2232,6 +2239,89 @@ class SeatRefreshService:
         )
         return "verified"
 
+    @staticmethod
+    def _empty_grid_offering_candidates(result, source: SeatSource):
+        """Same offering selector for legacy recovery and negative precheck."""
+        query = parse_qs(urlparse(source.recovery_detail_url).query)
+        expected_id = (query.get("CRSE_ID") or [""])[0]
+        expected_offer = (query.get("CRSE_OFFER_NBR") or [""])[0]
+        expected_career = (query.get("ACAD_CAREER") or [""])[0]
+        if not expected_id or not expected_offer:
+            return None
+        return [
+            hit for hit in result.courses
+            if hit.course_code == source.course_codes[0]
+            and hit.term == source.recovery_term
+            and hit.term_code == source.recovery_term_code
+            and hit.subject == source.recovery_subject
+            and str(hit.crse_id or "") == expected_id
+            and str(hit.crse_offer_nbr or "") == expected_offer
+            and (not expected_career or not hit.acad_career
+                 or str(hit.acad_career) == expected_career)
+            and hit.detail_url
+            and (hit.section_count is None or hit.section_count > 0)
+        ]
+
+    def _recent_empty_grid_precheck(self, client, source_url, source):
+        """Negative hint ONLY: no seat writes, missing flags or new requests.
+
+        Only routine work can defer optional recovery. An inconclusive hint
+        keeps the original recovery path. The stored search is never used
+        to fetch a detail URL or establish a healthy PeopleSoft session.
+        """
+        with self._lock:
+            now_wall = time.time()
+            if (self._next_selected_was_manual
+                    or self._interests.get(source_url, 0.0) > now_wall
+                    or self._saved_interests.get(source_url, 0.0) > now_wall):
+                return None
+        snapshot = self._recent_fresh_subject
+        if snapshot is None:
+            return None
+        owner, context, generation, captured, pages = snapshot
+        age = time.monotonic() - captured
+        if (owner is not client or not isinstance(generation, int)
+                or getattr(client, "public_session_generation", None) != generation
+                or not 0 <= age <= SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS
+                or context != self._worker_context_affinity
+                or context != self._seat_source_context(source)
+                or source_url not in self._reuse_exact_source_urls):
+            return None
+        try:
+            term, strm, subject = context
+            if (pages.term, pages.term_code, pages.subject) != context:
+                return None
+            if pages.exact_facet_applied is not True or pages.verified_absent:
+                return None
+            result = client.parse_subject_pages(pages)
+            if (result.term, result.term_code, result.subject) != context:
+                return None
+            # Requested term metadata alone is not independent evidence.
+            if not any(
+                hit.subject == subject and hit.term_code == strm and hit.detail_url
+                and parse_qs(urlparse(hit.detail_url).query, keep_blank_values=True).get("STRM") == [strm]
+                for hit in result.courses
+            ):
+                return None
+            if result.complete is False and result.filtered_result_cap_warning is True:
+                return "recent_subject_capped"
+            if result.complete is not True:
+                return None
+            candidates = self._empty_grid_offering_candidates(result, source)
+            if candidates is not None and len(candidates) != 1:
+                return "recent_subject_offering_not_unique_or_missing"
+        except Exception:
+            # Diagnostics / optional negative evidence must not break recovery.
+            return None
+        return None
+
+    def _empty_grid_precheck_status_locked(self):
+        counts = {reason: sum(kind == "empty_precheck_" + reason
+                              for _, kind, _ in self._seat_throughput_events)
+                  for reason in ("recent_subject_capped", "recent_subject_offering_not_unique_or_missing")}
+        return {"schema_version": 1, "max_search_age_seconds": SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS,
+                "deferred_last_300s": sum(counts.values()), "reasons": counts}
+
     def _recover_explicit_empty_grid(
         self, client: SdsuPeopleSoftSession, source_url: str, source: SeatSource,
         *, refresh_started_monotonic: float | None = None,
@@ -2268,6 +2358,18 @@ class SeatRefreshService:
             if (now - self._last_empty_recovery_attempt_monotonic
                     < SEAT_EMPTY_GRID_RECOVERY_GLOBAL_INTERVAL_SECONDS):
                 raise unverified("global_rate_limit")
+
+        precheck = self._recent_empty_grid_precheck(client, source_url, source)
+        if precheck is not None:
+            with self._lock:
+                self._seat_throughput_events.append((time.time(), "empty_precheck_" + precheck, 0))
+            raise unverified(precheck)
+        # Only actual optional recovery consumes the existing global interval.
+        with self._lock:
+            now = time.monotonic()
+            if (now - self._last_empty_recovery_attempt_monotonic
+                    < SEAT_EMPTY_GRID_RECOVERY_GLOBAL_INTERVAL_SECONDS):
+                raise unverified("global_rate_limit")
             self._last_empty_recovery_attempt_monotonic = now
 
         try:
@@ -2292,25 +2394,9 @@ class SeatRefreshService:
             ):
                 raise unverified("incomplete_or_wrong_subject_search")
 
-            query = parse_qs(urlparse(source.recovery_detail_url).query)
-            expected_id = (query.get("CRSE_ID") or [""])[0]
-            expected_offer = (query.get("CRSE_OFFER_NBR") or [""])[0]
-            expected_career = (query.get("ACAD_CAREER") or [""])[0]
-            if not expected_id or not expected_offer:
+            candidates = self._empty_grid_offering_candidates(result, source)
+            if candidates is None:
                 raise unverified("missing_course_identity")
-            candidates = [
-                hit for hit in result.courses
-                if hit.course_code == course_code
-                and hit.term == source.recovery_term
-                and hit.term_code == source.recovery_term_code
-                and hit.subject == source.recovery_subject
-                and str(hit.crse_id or "") == expected_id
-                and str(hit.crse_offer_nbr or "") == expected_offer
-                and (not expected_career or not hit.acad_career
-                     or str(hit.acad_career) == expected_career)
-                and hit.detail_url
-                and (hit.section_count is None or hit.section_count > 0)
-            ]
             if len(candidates) != 1:
                 raise unverified("course_offering_not_unique_or_missing")
             fresh_detail_url = candidates[0].detail_url
@@ -3083,6 +3169,7 @@ class SeatRefreshService:
             "subject_context_diagnostics_last_300s": self._subject_context_diagnostics_locked(),
             "adaptive_subject_reuse": self._adaptive_reuse_status_locked(),
             "seat_failure_cost_last_300s": self._failure_cost_summary_locked(),
+            "empty_grid_recovery_precheck": self._empty_grid_precheck_status_locked(),
             "subject_session_reuse": {
                 "guard_version": 2,
                 "same_term_only": True,
