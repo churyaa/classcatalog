@@ -138,6 +138,7 @@ LOGGER = logging.getLogger(__name__)
 
 # Max routine pages in a row from one semester + subject before affinity pauses.
 SEAT_ROUTINE_SUBJECT_BATCH_MAX = 8
+SEAT_PROVEN_ROUTINE_BATCH_MAX = 3
 # SEAT_BOUNDED_SUBJECT_BATCH_V2: limit the age gap and overtaking cost per batch.
 SEAT_SUBJECT_BATCH_MAX_AGE_GAP_SECONDS = 900.0
 SEAT_SUBJECT_BATCH_MAX_OVERTAKEN_PAGES = 12
@@ -379,6 +380,7 @@ class SeatRefreshService:
         self._context_followup_after: tuple[str, float] | None = None
         # CLASSCATALOG_ROUTINE_SPRING_CONTEXT_FOLLOWUP_V1: one bounded Spring routine sibling on a verified success.
         self._routine_followup_after: tuple[str, float] | None = None
+        self._proven_extra_followup_after: tuple[str, float] | None = None
         # CLASSCATALOG_VIEWED_CHAIN_CONTEXT_V1: one extra verified Spring sibling after viewed follow-up.
         self._routine_followup_from_viewed = False
         self._preferred_cursor = 0
@@ -955,22 +957,67 @@ class SeatRefreshService:
         self._context_followup_after = (chosen, now)
         self._routine_followup_after = None
         self._routine_followup_from_viewed = False
+        self._proven_extra_followup_after = None
         self._routine_batch_context = None
         self._routine_batch_count = 0
         self._seat_throughput_events.append((now, "priority", 0))
         return chosen
 
-    def _choose_context_followup_locked(
-        self, context: tuple[str, str, str], now: float,
-    ) -> str | None:
-        """Choose one stale, non-viewed page while verified context is still live.
+    def _recent_batch_search_locked(self, context):
+        """Local scheduling hint only; never authorize a seat or session update."""
+        snapshot = self._recent_fresh_subject
+        if snapshot is None:
+            return None
+        client, captured_context, generation, captured, pages = snapshot
+        age = time.monotonic() - captured
+        if (captured_context != context or context != self._worker_context_affinity
+                or not isinstance(generation, int)
+                or getattr(client, "public_session_generation", None) != generation
+                or not 0 <= age <= SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS):
+            return None
+        try:
+            if ((pages.term, pages.term_code, pages.subject) != context
+                    or pages.exact_facet_applied is not True or pages.verified_absent):
+                return None
+            result = client.parse_subject_pages(pages)
+            if ((result.term, result.term_code, result.subject) != context
+                    or result.complete is not True):
+                return None
+            return pages, result
+        except Exception:
+            return None
 
-        Only the existing worker calls this, after a *successful* viewed refresh.
-        No request is issued here. Cooldowns, interest and recent attempts are
-        respected; at most one extra page can follow each viewed selection.
+    def _batch_offering_proven_locked(self, search, context, url):
+        if search is None or url not in self._reuse_exact_source_urls:
+            return False
+        pages, result = search
+        source = self._sources[url]
+        try:
+            candidates = self._empty_grid_offering_candidates(result, source)
+            if candidates is None or len(candidates) != 1:
+                return False
+            hit = candidates[0]
+            if hit.section_count is None or hit.section_count <= 0:
+                return False
+            expected = parse_qs(urlparse(source.recovery_detail_url).query, keep_blank_values=True)
+            observed = parse_qs(urlparse(hit.detail_url).query, keep_blank_values=True)
+            if any(len(expected.get(key, ())) != 1 or not expected[key][0]
+                   or observed.get(key) != expected[key]
+                   for key in ("CRSE_ID", "CRSE_OFFER_NBR", "ACAD_CAREER")):
+                return False
+            if observed.get("STRM") != [context[1]]:
+                return False
+            return self._reuse_search_proves_target(pages, result, context, source)
+        except Exception:
+            return False
+
+    def _choose_context_followup_with_proof_locked(self, context, now, *, require_proof=False):
+        """Prefer a proven sibling only inside existing freshness/rank limits.
+
+        Never exclude a source from the normal scheduler. No network calls,
+        new identity rules, freshness writes or retry-state modifications.
         """
-        oldest: tuple[float, float] | None = None
-        selected: str | None = None
+        eligible = []
         stale_before = now - self.stale_after_seconds
         for url in self._sources_by_context.get(context, ()):
             if url in self._interests:
@@ -983,10 +1030,58 @@ class SeatRefreshService:
             last_success = self._source_last_success.get(url, 0.0)
             if last_success > stale_before:
                 continue
-            age = (last_success, last_attempt)
-            if oldest is None or age < oldest:
-                selected, oldest = url, age
-        return selected
+            eligible.append(((last_success, last_attempt), url))
+        if not eligible:
+            return None, False
+        # Stable sort retains the legacy ordering for ties.
+        eligible.sort(key=lambda item: item[0])
+        best_age, best = eligible[0]
+        search = self._recent_batch_search_locked(context)
+        if self._batch_offering_proven_locked(search, context, best):
+            return best, True
+        if search is not None:
+            older = 0
+            previous_age = best_age
+            for index, (age, url) in enumerate(eligible[1:], 1):
+                if age != previous_age:
+                    older, previous_age = index, age
+                same_tier = (age[0] == 0.0) == (best_age[0] == 0.0)
+                gap = age[1] - best_age[1] if best_age[0] == 0.0 else age[0] - best_age[0]
+                if (not same_tier or not 0 <= gap <= SEAT_SUBJECT_BATCH_MAX_AGE_GAP_SECONDS
+                        or older > SEAT_SUBJECT_BATCH_MAX_OVERTAKEN_PAGES):
+                    continue
+                if self._batch_offering_proven_locked(search, context, url):
+                    self._seat_throughput_events.append((now, "batch_proven_reorder", 0))
+                    return url, True
+        return (None, False) if require_proof else (best, False)
+
+    def _choose_context_followup_locked(self, context, now):
+        return self._choose_context_followup_with_proof_locked(context, now)[0]
+
+    def _extra_batch_fair_locked(self, url, now):
+        """The new extra slot must also satisfy global preferred-pool fairness."""
+        if url not in self._preferred_sources:
+            return False
+        age = (self._source_last_success.get(url, 0.0),
+               self._source_last_attempt.get(url, 0.0))
+        ages = [(self._source_last_success.get(other, 0.0),
+                 self._source_last_attempt.get(other, 0.0))
+                for other in self._preferred_sources
+                if self._source_retry_after.get(other, 0.0) <= now]
+        if not ages:
+            return False
+        oldest = min(ages)
+        same_tier = (age[0] == 0.0) == (oldest[0] == 0.0)
+        gap = age[1] - oldest[1] if oldest[0] == 0.0 else age[0] - oldest[0]
+        return (same_tier and 0 <= gap <= SEAT_SUBJECT_BATCH_MAX_AGE_GAP_SECONDS
+                and sum(other < age for other in ages) <= SEAT_SUBJECT_BATCH_MAX_OVERTAKEN_PAGES)
+
+    def _context_batch_selection_status_locked(self):
+        return {"schema_version": 1,
+                "max_proven_routine_batch": SEAT_PROVEN_ROUTINE_BATCH_MAX,
+                "proven_reorders_last_300s": sum(kind == "batch_proven_reorder" for _, kind, _ in self._seat_throughput_events),
+                "extra_followups_armed_last_300s": sum(kind == "batch_extra_armed" for _, kind, _ in self._seat_throughput_events),
+                "extra_followups_selected_last_300s": sum(kind == "batch_extra_selected" for _, kind, _ in self._seat_throughput_events)}
 
     def _take_routine_context_followup_locked(self, now: float) -> str | None:
         """Consume a single pending verified Spring sibling; never chain implicitly.
@@ -996,10 +1091,14 @@ class SeatRefreshService:
         """
         routine_followup = self._routine_followup_after
         viewed_origin = self._routine_followup_from_viewed
+        extra = routine_followup is not None and routine_followup == self._proven_extra_followup_after
+        self._proven_extra_followup_after = None
         self._routine_followup_after = None
         self._routine_followup_from_viewed = False
+        self._proven_extra_followup_after = None
         if (
             routine_followup is None
+            or (extra and self._routine_batch_count >= SEAT_PROVEN_ROUTINE_BATCH_MAX)
             or not self._preferred_sources
             or (self._other_sources and self._routine_turn % 5 == 4)
         ):
@@ -1017,8 +1116,8 @@ class SeatRefreshService:
             )
         ):
             return None
-        sibling = self._choose_context_followup_locked(context, now)
-        if sibling is None:
+        sibling, proven = self._choose_context_followup_with_proof_locked(context, now, require_proof=extra)
+        if sibling is None or (extra and not self._extra_batch_fair_locked(sibling, now)):
             return None
         self._consecutive_viewed_selections = 0
         if self._routine_batch_context == context:
@@ -1031,6 +1130,15 @@ class SeatRefreshService:
         self._seat_throughput_events.append((now, "routine_context_followup", 0))
         if viewed_origin:
             self._seat_throughput_events.append((now, "viewed_chain_followup", 0))
+        if extra:
+            self._seat_throughput_events.append((now, "batch_extra_selected", 0))
+        elif proven and self._routine_batch_count < SEAT_PROVEN_ROUTINE_BATCH_MAX:
+            # One additional routine sibling, only after success and live proof.
+            # It is NOT a viewed-origin exception: viewed/saved/manual work
+            # preempts it, and the reserved other-term slot still wins.
+            self._routine_followup_after = (sibling, now)
+            self._proven_extra_followup_after = self._routine_followup_after
+            self._seat_throughput_events.append((now, "batch_extra_armed", 0))
         return sibling
 
     def _next_source(self, iteration: int) -> str | None:
@@ -1046,6 +1154,7 @@ class SeatRefreshService:
                     self._context_followup_after = None
                     self._routine_followup_after = None
                     self._routine_followup_from_viewed = False
+                    self._proven_extra_followup_after = None
                     self._routine_batch_context = None
                     self._routine_batch_count = 0
                     self._seat_throughput_events.append((now, "priority", 0))
@@ -1147,6 +1256,7 @@ class SeatRefreshService:
                     self._context_followup_after = None
                     self._routine_followup_after = None
                     self._routine_followup_from_viewed = False
+                    self._proven_extra_followup_after = None
                     self._routine_batch_context = None
                     self._routine_batch_count = 0
                     self._seat_throughput_events.append((now, "saved", 0))
@@ -3170,6 +3280,7 @@ class SeatRefreshService:
             "adaptive_subject_reuse": self._adaptive_reuse_status_locked(),
             "seat_failure_cost_last_300s": self._failure_cost_summary_locked(),
             "empty_grid_recovery_precheck": self._empty_grid_precheck_status_locked(),
+            "context_batch_selection": self._context_batch_selection_status_locked(),
             "subject_session_reuse": {
                 "guard_version": 2,
                 "same_term_only": True,
