@@ -495,6 +495,8 @@ class SeatRefreshService:
         self._seat_throughput_events: deque[tuple[float, str, int]] = deque(maxlen=10000)
         # Bounded, nonpersistent timing samples: one per context attempt and page call.
         self._seat_stage_durations: deque[tuple[float, str, float]] = deque(maxlen=2000)
+        # Independent bounded ring; do not evict legacy timing samples.
+        self._subject_context_diagnostics: deque[tuple[float, str, bool, float, str]] = deque(maxlen=2000)
         self._worker_context_affinity: tuple[str, str, str] | None = None
         self._routine_batch_context: tuple[str, str, str] | None = None
         self._routine_batch_count = 0
@@ -1269,6 +1271,123 @@ class SeatRefreshService:
             self._subject_reuse_guard.reject(reason, time.monotonic())
             self._seat_throughput_events.append((time.time(), "reuse_cooldown", 0))
 
+    @staticmethod
+    def _reuse_search_rejection_reason(pages, result, context, source: SeatSource) -> str:
+        """Explain a false proof, without changing the authoritative V2 predicate.
+
+        For multiple rows, report the first failure at the deepest matching
+        stage. Requested term metadata alone is not independent evidence.
+        Never return a URL, response body, cookie or arbitrary exception text.
+        """
+        term, strm, subject = context
+        if pages.verified_absent:
+            return "verified_absent_subject"
+        if pages.subject != subject or result.subject != subject:
+            return "subject_mismatch"
+        if (pages.term != term or pages.term_code != strm
+                or result.term != term or result.term_code != strm):
+            return "requested_term_metadata_mismatch"
+        if result.complete is not True:
+            return "incomplete_subject_result"
+        if not result.courses:
+            return "empty_subject_result"
+        if not source.recovery_detail_url:
+            return "missing_source_detail_url"
+        identifiers = parse_qs(urlparse(source.recovery_detail_url).query)
+        crse_id = (identifiers.get("CRSE_ID") or [""])[0]
+        offer = (identifiers.get("CRSE_OFFER_NBR") or [""])[0]
+        if not crse_id or not offer:
+            return "missing_source_offering_identity"
+        career = identifiers.get("ACAD_CAREER")
+        if not career or len(career) != 1 or not career[0]:
+            return "missing_or_ambiguous_source_career"
+
+        best_depth, best_reason = -1, "missing_target_course"
+        for hit in result.courses:
+            if hit.course_code not in source.course_codes:
+                depth, reason = 0, "missing_target_course"
+            elif hit.term != term or hit.term_code != strm or hit.subject != subject:
+                depth, reason = 1, "target_row_metadata_mismatch"
+            elif str(hit.crse_id or "") != crse_id:
+                depth, reason = 2, "target_course_id_mismatch"
+            elif str(hit.crse_offer_nbr or "") != offer:
+                depth, reason = 3, "target_offering_mismatch"
+            elif not getattr(hit, "detail_url", None):
+                depth, reason = 4, "missing_returned_detail_url"
+            else:
+                observed = parse_qs(urlparse(hit.detail_url).query, keep_blank_values=True)
+                if not observed.get("STRM") or observed["STRM"] == [""]:
+                    depth, reason = 5, "missing_independent_term_evidence"
+                elif observed.get("STRM") != [strm]:
+                    depth, reason = 5, "returned_url_term_mismatch"
+                elif observed.get("CRSE_ID") != [crse_id]:
+                    depth, reason = 6, "returned_url_course_id_mismatch"
+                elif observed.get("CRSE_OFFER_NBR") != [offer]:
+                    depth, reason = 7, "returned_url_offering_mismatch"
+                elif not observed.get("ACAD_CAREER") or observed["ACAD_CAREER"] == [""]:
+                    depth, reason = 8, "missing_returned_career"
+                elif observed.get("ACAD_CAREER") != career:
+                    depth, reason = 8, "returned_url_career_mismatch"
+                else:
+                    # Defensive: a false result from the authoritative predicate
+                    # should not have a fully matching row. Do not accept it here.
+                    depth, reason = 9, "unclassified_proof_rejection"
+            if depth > best_depth:
+                best_depth, best_reason = depth, reason
+        return best_reason
+
+    def _record_subject_context_diagnostic(
+        self, phase: str, success: bool, started: float, reason: str = "",
+    ) -> None:
+        finished = time.monotonic()
+        with self._lock:
+            self._subject_context_diagnostics.append((
+                finished, phase, success, max(0.0, finished - started), reason,
+            ))
+
+    def _subject_context_diagnostics_locked(self) -> dict[str, object]:
+        """Monotonic five-minute samples; phases do not overlap each other.
+
+        Failed preparations are a separate end-to-end rollup and MUST NOT be
+        added to phase durations. All samples are recorded at completion.
+        """
+        cutoff = time.monotonic() - 300.0
+        samples = self._subject_context_diagnostics
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+        phases = (
+            "fresh", "reuse_verified", "reuse_rejected", "fallback_fresh",
+            "reuse_internal_reset", "reuse_aborted",
+        )
+        groups = {phase: [] for phase in (*phases, "failed_preparation")}
+        reasons: dict[str, int] = {}
+        last_reason = None
+        for _, phase, success, duration, reason in samples:
+            groups[phase].append((success, duration))
+            if reason and phase in {"reuse_rejected", "reuse_internal_reset", "reuse_aborted"}:
+                reasons[reason] = reasons.get(reason, 0) + 1
+                last_reason = reason
+
+        def summarize(rows):
+            count = len(rows)
+            successes = sum(success for success, _ in rows)
+            total = sum(duration for _, duration in rows)
+            return {
+                "attempts": count, "successes": successes, "failures": count - successes,
+                "seconds": round(total, 3),
+                "avg_seconds": round(total / count, 3) if count else None,
+                "max_seconds": round(max(duration for _, duration in rows), 3) if count else None,
+            }
+
+        return {
+            "schema_version": 1,
+            "window_seconds": 300,
+            "phases": {phase: summarize(groups[phase]) for phase in phases},
+            "failed_preparations": summarize(groups["failed_preparation"]),
+            "reuse_rejection_reasons": dict(sorted(reasons.items())),
+            "last_reuse_rejection_reason": last_reason,
+        }
+
     def _prepare_worker_subject(
         self, client: SdsuPeopleSoftSession, context: tuple[str, str, str],
         source: SeatSource, *, can_reuse: bool,
@@ -1279,16 +1398,28 @@ class SeatRefreshService:
         A failed/incomplete/wrong-target search never reaches a seat update.
         """
         term, strm, subject = context
+        preparation_started = time.monotonic()
+        fresh_phase = "fresh"
         if can_reuse:
             with self._lock:
                 self._seat_throughput_events.append((time.time(), "reuse_attempt", 0))
+            reuse_started = time.monotonic()
             generation_before = client.public_session_generation
+            reason = "subject_search_error"
             try:
                 pages = client.rehydrate_subject_context(
                     term=term, term_code=strm, subject=subject, reset_session=False,
                 )
+                reason = "subject_parse_error"
                 result = client.parse_subject_pages(pages)
+                reason = "verification_error"
                 if not self._reuse_search_proves_target(pages, result, context, source):
+                    # Diagnostics cannot make a rejected proof acceptable or
+                    # prevent the mandatory fresh fallback.
+                    try:
+                        reason = self._reuse_search_rejection_reason(pages, result, context, source)
+                    except Exception:
+                        reason = "unclassified_proof_rejection"
                     raise ValueError("Reused subject search did not prove the exact offering")
                 if client.public_session_generation != generation_before:
                     # The scraper's internal state-recovery already reset the
@@ -1296,30 +1427,59 @@ class SeatRefreshService:
                     with self._lock:
                         self._seat_throughput_events.append((time.time(), "reuse_internal_reset", 0))
                     self._reject_subject_reuse("internal_reset")
+                    self._record_subject_context_diagnostic(
+                        "reuse_internal_reset", True, reuse_started, "internal_reset",
+                    )
+                    LOGGER.info(
+                        "seat_subject_session_reuse_internal_reset term=%s subject=%s reason=internal_reset",
+                        term, subject,
+                    )
                     return False
                 with self._lock:
                     self._subject_reuse_guard.verified()
                     self._seat_throughput_events.append((time.time(), "reuse_verified", 0))
+                self._record_subject_context_diagnostic("reuse_verified", True, reuse_started)
                 return True
-            except (PeopleSoftTransientError, PeopleSoftCircuitBreakerOpen):
+            except (PeopleSoftTransientError, PeopleSoftCircuitBreakerOpen) as exc:
                 # Respect SDSU throttling and circuit breakers: no immediate
                 # extra fresh-session request after a rate-limit/final failure.
                 self._reject_subject_reuse("upstream_transient")
+                reason = ("upstream_circuit_breaker" if isinstance(exc, PeopleSoftCircuitBreakerOpen)
+                          else "upstream_transient")
+                self._record_subject_context_diagnostic("reuse_aborted", False, reuse_started, reason)
+                self._record_subject_context_diagnostic("failed_preparation", False, preparation_started)
+                LOGGER.warning(
+                    "seat_subject_session_reuse_rejected term=%s subject=%s reason=%s error_type=%s fallback=false",
+                    term, subject, reason, type(exc).__name__,
+                )
                 raise
             except Exception as exc:
                 with self._lock:
                     self._seat_throughput_events.append((time.time(), "reuse_fallback", 0))
                 self._reject_subject_reuse("rejected_search")
+                self._record_subject_context_diagnostic("reuse_rejected", False, reuse_started, reason)
                 LOGGER.warning(
-                    "seat_subject_session_reuse_rejected term=%s subject=%s error_type=%s",
-                    term, subject, type(exc).__name__,
+                    "seat_subject_session_reuse_rejected term=%s subject=%s reason=%s error_type=%s fallback=true",
+                    term, subject, reason, type(exc).__name__,
                 )
                 # A failed reused search can leave opaque PeopleSoft state.
                 # One fresh reset is mandatory; the existing worker catches
                 # failures of this fresh attempt and preserves prior seats.
+                fresh_phase = "fallback_fresh"
+        fresh_started = time.monotonic()
         with self._lock:
             self._subject_reuse_guard.fresh()
-        client.rehydrate_subject_context(term=term, term_code=strm, subject=subject)
+        try:
+            client.rehydrate_subject_context(term=term, term_code=strm, subject=subject)
+        except Exception as exc:
+            self._record_subject_context_diagnostic(fresh_phase, False, fresh_started)
+            self._record_subject_context_diagnostic("failed_preparation", False, preparation_started)
+            LOGGER.warning(
+                "seat_subject_context_failed term=%s subject=%s phase=%s error_type=%s",
+                term, subject, fresh_phase, type(exc).__name__,
+            )
+            raise
+        self._record_subject_context_diagnostic(fresh_phase, True, fresh_started)
         return False
 
     def _run(self) -> None:
@@ -2837,6 +2997,7 @@ class SeatRefreshService:
             }
         return {
             "seat_refresh_phases_last_300s": phase_summary,
+            "subject_context_diagnostics_last_300s": self._subject_context_diagnostics_locked(),
             "subject_session_reuse": {
                 "guard_version": 2,
                 "same_term_only": True,
