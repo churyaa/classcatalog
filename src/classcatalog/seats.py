@@ -138,6 +138,7 @@ LOGGER = logging.getLogger(__name__)
 
 # Max routine pages in a row from one semester + subject before affinity pauses.
 SEAT_ROUTINE_SUBJECT_BATCH_MAX = 8
+SEAT_INVENTORY_RETRY_LANE_INTERVAL = 5
 SEAT_PROVEN_ROUTINE_BATCH_MAX = 3
 # SEAT_BOUNDED_SUBJECT_BATCH_V2: limit the age gap and overtaking cost per batch.
 SEAT_SUBJECT_BATCH_MAX_AGE_GAP_SECONDS = 900.0
@@ -456,6 +457,8 @@ class SeatRefreshService:
         self._source_last_attempt: dict[str, float] = {}
         self._source_retry_after: dict[str, float] = {}
         self._source_failure_streak: dict[str, int] = {}
+        self._inventory_retry_sources: set[str] = set()
+        self._inventory_retry_turns: dict[tuple[str, str | None], int] = {}
         self._term_attempts: dict[str, int] = {}
         self._term_successes: dict[str, int] = {}
         self._term_failures: dict[str, int] = {}
@@ -780,6 +783,63 @@ class SeatRefreshService:
             self._wake.set()
         return len(candidates), len(refreshable_physical)
 
+    def _inventory_retry_lane_locked(self, urls, cursor_name, now, term):
+        """Reserve one in five mixed ordinary routine picks for review retries.
+
+        Return True for review, False for ordinary, None when only one lane
+        is ready. Counters are independent for each scheduler pool. Manual,
+        viewed and saved selection do not enter this helper.
+        """
+        if not self._inventory_retry_sources:
+            return None
+        ordinary = review = False
+        for url in urls:
+            if self._source_retry_after.get(url, 0.0) > now:
+                continue
+            if url in self._inventory_retry_sources:
+                review = True
+            else:
+                ordinary = True
+            if ordinary and review:
+                break
+        if not (ordinary and review):
+            return None
+        key = (cursor_name, term)
+        return self._inventory_retry_turns.get(key, 0) >= SEAT_INVENTORY_RETRY_LANE_INTERVAL - 1
+
+    def _record_inventory_retry_selection_locked(self, url, cursor_name, term, lane, now):
+        key = (cursor_name, term)
+        if lane is not None:
+            if lane:
+                self._inventory_retry_turns[key] = 0
+            else:
+                self._inventory_retry_turns[key] = min(
+                    SEAT_INVENTORY_RETRY_LANE_INTERVAL - 1,
+                    self._inventory_retry_turns.get(key, 0) + 1,
+                )
+        if url in self._inventory_retry_sources:
+            self._seat_throughput_events.append((now, "inventory_retry_selected", 0))
+        elif lane is False:
+            self._seat_throughput_events.append((now, "inventory_ordinary_selected", 0))
+
+    def _inventory_retry_lane_status_locked(self):
+        now = time.time()
+        return {
+            "schema_version": 1,
+            "interval": SEAT_INVENTORY_RETRY_LANE_INTERVAL,
+            "tracked_sources": len(self._inventory_retry_sources),
+            "eligible_review_sources": sum(
+                self._source_retry_after.get(url, 0.0) <= now
+                for url in self._inventory_retry_sources
+            ),
+            "review_selections_last_300s": sum(
+                kind == "inventory_retry_selected" for _, kind, _ in self._seat_throughput_events
+            ),
+            "ordinary_mixed_selections_last_300s": sum(
+                kind == "inventory_ordinary_selected" for _, kind, _ in self._seat_throughput_events
+            ),
+        }
+
     def _next_ready_routine(
         self,
         urls: tuple[str, ...],
@@ -792,8 +852,8 @@ class SeatRefreshService:
 
         Spring/other allocation is done by _next_source and is unchanged.
         Manual and viewed requests preempt this routine selection entirely.
-        Never advance an already-successful page ahead of a never-successful
-        page. Within a single freshness tier, permit at most a short, bounded
+        Within each lane, never advance an already-successful page ahead of a
+        never-successful page. Within a single freshness tier, permit a bounded
         bypass of similarly aged pages to avoid repeated PeopleSoft rehydrates.
         """
         count = len(urls)
@@ -807,6 +867,7 @@ class SeatRefreshService:
         best_age: tuple[float, float] | None = None
         matching_index: int | None = None
         matching_age: tuple[float, float] | None = None
+        lane = self._inventory_retry_lane_locked(urls, cursor_name, now, term)
         eligible_ages: list[tuple[float, float]] = []
         active_context = self._worker_context_affinity
         if (
@@ -820,6 +881,8 @@ class SeatRefreshService:
             index = (cursor + offset) % count
             url = urls[index]
             if self._source_retry_after.get(url, 0.0) > now:
+                continue
+            if lane is not None and (url in self._inventory_retry_sources) != lane:
                 continue
             age = (
                 self._source_last_success.get(url, 0.0),
@@ -864,6 +927,7 @@ class SeatRefreshService:
         else:
             setattr(self, cursor_name, best_index + 1)
         chosen_url = urls[best_index]
+        self._record_inventory_retry_selection_locked(chosen_url, cursor_name, term, lane, now)
         if best_index != original_best_index:
             # Selection events are not successful refresh events: report them
             # separately in the admin-only throughput telemetry.
@@ -1020,7 +1084,8 @@ class SeatRefreshService:
         eligible = []
         stale_before = now - self.stale_after_seconds
         for url in self._sources_by_context.get(context, ()):
-            if url in self._interests:
+            # Known review work uses its bounded routine retry lane, not bonus slots.
+            if url in self._inventory_retry_sources or url in self._interests:
                 continue
             if self._source_retry_after.get(url, 0.0) > now:
                 continue
@@ -1067,7 +1132,8 @@ class SeatRefreshService:
         ages = [(self._source_last_success.get(other, 0.0),
                  self._source_last_attempt.get(other, 0.0))
                 for other in self._preferred_sources
-                if self._source_retry_after.get(other, 0.0) <= now]
+                if self._source_retry_after.get(other, 0.0) <= now
+                and other not in self._inventory_retry_sources]
         if not ages:
             return False
         oldest = min(ages)
@@ -1868,6 +1934,7 @@ class SeatRefreshService:
             if isinstance(exc, SeatRefreshRecoveryDeferredError):
                 delay = SEAT_OPTIONAL_RECOVERY_COOLDOWN_SECONDS
             elif isinstance(exc, (SeatInventoryMismatchError, SeatUnverifiedEmptyGridError)):
+                self._inventory_retry_sources.add(source_url)
                 # Empty-but-unverified pages also use a long cooldown, preventing
                 # repeated expensive recoveries while SDSU's state is inconsistent.
                 delay = min(SEAT_INVENTORY_MISMATCH_COOLDOWN_MAX_SECONDS,
@@ -2844,6 +2911,7 @@ class SeatRefreshService:
                 self._source_last_success[source_url] = completed_at
                 self._source_retry_after.pop(source_url, None)
                 self._source_failure_streak.pop(source_url, None)
+                self._inventory_retry_sources.discard(source_url)
                 self._successful_since_start.add(source_url)
                 for name in self._source_term_names.get(source_url, ()):
                     self._term_successes[name] = self._term_successes.get(name, 0) + 1
@@ -2923,6 +2991,13 @@ class SeatRefreshService:
                         cleaned.intersection_update(source.schedule_to_term)
                     if cleaned:
                         destination[url] = cleaned
+        # Seed only full disjoint-grid review candidates already retained in the
+        # existing cache. No new cache fields; no claim of current removal.
+        for url, missing in self._missing_numbers_by_source.items():
+            observed = self._unlisted_numbers_by_source.get(url, set())
+            expected = set(self._sources[url].schedule_to_term)
+            if expected and missing == expected and observed and not observed & expected:
+                self._inventory_retry_sources.add(url)
         # A cache write can now contain inventory-drift evidence without any
         # successful seat fetch. Never misreport that write as a live refresh.
         if self._source_last_success:
@@ -3281,6 +3356,7 @@ class SeatRefreshService:
             "seat_failure_cost_last_300s": self._failure_cost_summary_locked(),
             "empty_grid_recovery_precheck": self._empty_grid_precheck_status_locked(),
             "context_batch_selection": self._context_batch_selection_status_locked(),
+            "inventory_retry_lane": self._inventory_retry_lane_status_locked(),
             "subject_session_reuse": {
                 "guard_version": 2,
                 "same_term_only": True,
