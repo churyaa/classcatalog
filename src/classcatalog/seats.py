@@ -145,6 +145,43 @@ SEAT_MAX_VIEWED_BURST = 4
 # CLASSCATALOG_VERIFIED_SUBJECT_SESSION_REUSE_V1: experimental, OFF by default.
 SEAT_SUBJECT_SESSION_REUSE_ENV = "CLASSCATALOG_SEAT_REUSE_SUBJECT_SESSION"
 
+# CLASSCATALOG_GUARDED_SUBJECT_REUSE_V2: only the optional no-reset path.
+SEAT_REUSE_MAX_CONSECUTIVE = 3
+SEAT_REUSE_COOLDOWN_SECONDS = 900.0
+
+
+class _SubjectReuseGuard:
+    """Single worker state; caller holds SeatRefreshService._lock."""
+    def __init__(self) -> None:
+        self.streak = 0
+        self.blocked_until = 0.0
+        self.last_reason = None
+
+    def fresh(self) -> None:
+        self.streak = 0
+
+    def reject(self, reason: str, now: float) -> None:
+        self.fresh()
+        self.blocked_until = max(self.blocked_until, now + SEAT_REUSE_COOLDOWN_SECONDS)
+        self.last_reason = reason
+
+    def blocked(self, now: float, *, same_term: bool, exact_source: bool,
+                generation_matches: bool) -> str | None:
+        if now < self.blocked_until:
+            return "cooldown"
+        if not same_term:
+            return "term"
+        if not exact_source:
+            return "source"
+        if not generation_matches:
+            return "generation"
+        if self.streak >= SEAT_REUSE_MAX_CONSECUTIVE:
+            return "limit"
+        return None
+
+    def verified(self) -> None:
+        self.streak += 1
+
 
 def _has_explicit_no_scheduled_classes_message(html: str) -> bool:
     """Recognize SDSU's *course-option* empty state, not generic page text.
@@ -283,6 +320,7 @@ class SeatRefreshService:
             os.getenv(SEAT_SUBJECT_SESSION_REUSE_ENV, "0").strip().lower()
             in {"1", "yes", "true", "on"}
         )
+        self._subject_reuse_guard = _SubjectReuseGuard()
         self._instructor_records = load_instructor_cache(self.instructor_cache_path)
         self.repository.apply_instructor_updates({
             key: str(raw.get("instructor") or "")
@@ -293,6 +331,23 @@ class SeatRefreshService:
         self._wake = Event()
         self._thread: Thread | None = None
         self._sources = self._build_sources()
+        # A single saved URL can collapse duplicate class numbers across terms.
+        # Check the original inventory, not just SeatSource.schedule_to_term.
+        self._reuse_exact_source_urls = set()
+        if self.subject_session_reuse_enabled:
+            identities = {}
+            for section in self.repository.sections:
+                url = section.source_url
+                if url not in self._sources:
+                    continue
+                identity = (section.term, section.term_code, section.subject,
+                            section.course_code, section.crse_id, section.crse_offer_nbr,
+                            section.acad_career)
+                identities.setdefault(url, set()).add(identity)
+            self._reuse_exact_source_urls = {
+                url for url, values in identities.items()
+                if len(values) == 1 and all(next(iter(values)))
+            }
         # Routine refresh scheduling: Spring first and four preferred pages for
         # each non-preferred page. Manual and actively viewed pages retain
         # their existing higher-priority queues. Other terms never starve.
@@ -1172,13 +1227,47 @@ class SeatRefreshService:
         offer = (identifiers.get("CRSE_OFFER_NBR") or [""])[0]
         if not crse_id or not offer:
             return False
-        return any(
-            hit.term == term and hit.term_code == strm and hit.subject == subject
-            and hit.course_code in source.course_codes
-            and str(hit.crse_id or "") == crse_id
-            and str(hit.crse_offer_nbr or "") == offer
-            for hit in result.courses
-        )
+        # parse_result_rows fills hit.term/term_code from the request. Require
+        # independent evidence from the actual returned detail link as well.
+        career = identifiers.get("ACAD_CAREER")
+        if not career or len(career) != 1 or not career[0]:
+            return False
+        for hit in result.courses:
+            if not (hit.term == term and hit.term_code == strm and hit.subject == subject
+                    and hit.course_code in source.course_codes
+                    and str(hit.crse_id or "") == crse_id
+                    and str(hit.crse_offer_nbr or "") == offer):
+                continue
+            detail_url = getattr(hit, "detail_url", None)
+            if not detail_url:
+                continue
+            observed = parse_qs(urlparse(detail_url).query, keep_blank_values=True)
+            if (observed.get("STRM") == [strm]
+                    and observed.get("CRSE_ID") == [crse_id]
+                    and observed.get("CRSE_OFFER_NBR") == [offer]
+                    and observed.get("ACAD_CAREER") == career):
+                return True
+        return False
+
+    def _guarded_subject_reuse_allowed(self, client, previous_context, context,
+                                       source: SeatSource, prepared_generation) -> bool:
+        generation = getattr(client, "public_session_generation", None)
+        with self._lock:
+            reason = self._subject_reuse_guard.blocked(
+                time.monotonic(), same_term=previous_context[:2] == context[:2],
+                exact_source=(source.url in self._reuse_exact_source_urls
+                              and set(source.schedule_to_term.values()) == {context[1]}),
+                generation_matches=isinstance(generation, int) and generation == prepared_generation,
+            )
+            if reason is not None:
+                self._seat_throughput_events.append((time.time(), "reuse_blocked_" + reason, 0))
+                return False
+            return True
+
+    def _reject_subject_reuse(self, reason: str) -> None:
+        with self._lock:
+            self._subject_reuse_guard.reject(reason, time.monotonic())
+            self._seat_throughput_events.append((time.time(), "reuse_cooldown", 0))
 
     def _prepare_worker_subject(
         self, client: SdsuPeopleSoftSession, context: tuple[str, str, str],
@@ -1206,17 +1295,21 @@ class SeatRefreshService:
                     # session. This was a valid fresh setup, not actual reuse.
                     with self._lock:
                         self._seat_throughput_events.append((time.time(), "reuse_internal_reset", 0))
+                    self._reject_subject_reuse("internal_reset")
                     return False
                 with self._lock:
+                    self._subject_reuse_guard.verified()
                     self._seat_throughput_events.append((time.time(), "reuse_verified", 0))
                 return True
             except (PeopleSoftTransientError, PeopleSoftCircuitBreakerOpen):
                 # Respect SDSU throttling and circuit breakers: no immediate
                 # extra fresh-session request after a rate-limit/final failure.
+                self._reject_subject_reuse("upstream_transient")
                 raise
             except Exception as exc:
                 with self._lock:
                     self._seat_throughput_events.append((time.time(), "reuse_fallback", 0))
+                self._reject_subject_reuse("rejected_search")
                 LOGGER.warning(
                     "seat_subject_session_reuse_rejected term=%s subject=%s error_type=%s",
                     term, subject, type(exc).__name__,
@@ -1224,6 +1317,8 @@ class SeatRefreshService:
                 # A failed reused search can leave opaque PeopleSoft state.
                 # One fresh reset is mandatory; the existing worker catches
                 # failures of this fresh attempt and preserves prior seats.
+        with self._lock:
+            self._subject_reuse_guard.fresh()
         client.rehydrate_subject_context(term=term, term_code=strm, subject=subject)
         return False
 
@@ -1239,6 +1334,10 @@ class SeatRefreshService:
                     client.bootstrap()
                     active_context: tuple[str, str, str] | None = None
                     healthy_session = False
+                    prepared_generation = None
+                    reused_context = False
+                    with self._lock:
+                        self._subject_reuse_guard.fresh()
                     self._worker_context_affinity = None
                     while not self._stop.is_set():
                         source_url = self._next_source(iteration)
@@ -1259,8 +1358,12 @@ class SeatRefreshService:
                             # source. Existing per-source recovery remains intact.
                             active_context = None
                             healthy_session = False
+                            reused_context = False
+                            prepared_generation = None
                             self._worker_context_affinity = None
-                        elif needed_context != active_context:
+                        elif needed_context != active_context or (
+                            reused_context and source.url not in self._reuse_exact_source_urls
+                        ):
                             started = time.monotonic()
                             try:
                                 term, term_code, subject = needed_context
@@ -1271,7 +1374,9 @@ class SeatRefreshService:
                                         and healthy_session
                                         and active_context is not None
                                         and self._worker_context_affinity == active_context
-                                        and isinstance(getattr(client, "public_session_generation", None), int)
+                                        and self._guarded_subject_reuse_allowed(
+                                            client, active_context, needed_context, source, prepared_generation,
+                                        )
                                     ),
                                 )
                             except Exception as exc:
@@ -1279,6 +1384,8 @@ class SeatRefreshService:
                                 # a successful seat refresh or removal signal.
                                 active_context = None
                                 healthy_session = False
+                                reused_context = False
+                                prepared_generation = None
                                 self._worker_context_affinity = None
                                 self._record_source_failure(
                                     source_url,
@@ -1296,6 +1403,8 @@ class SeatRefreshService:
                                     ))
                             active_context = needed_context
                             self._worker_context_affinity = active_context
+                            prepared_generation = getattr(client, "public_session_generation", None)
+                            reused_context = reused
                             with self._lock:
                                 self._seat_throughput_events.append((time.time(), "context", 0))
                             LOGGER.info(
@@ -1314,6 +1423,10 @@ class SeatRefreshService:
                             fast_result = self._refresh_viewed_class_fast(client, source_url)
                             if fast_result == "not_applicable":
                                 self._refresh_source(client, source_url)
+                        except Exception:
+                            if reused_context:
+                                self._reject_subject_reuse("page_exception")
+                            raise
                         finally:
                             # Includes retries, parsing and in-page recovery.
                             with self._lock:
@@ -1322,9 +1435,25 @@ class SeatRefreshService:
                                     "viewed_worker" if fast_result != "not_applicable" else "page",
                                     time.monotonic() - page_started,
                                 ))
+                        generation_changed = (
+                            self.subject_session_reuse_enabled
+                            and prepared_generation is not None
+                            and getattr(client, "public_session_generation", None) != prepared_generation
+                        )
+                        if reused_context and (
+                            self._failed_sources != failures_before
+                            or self._worker_context_affinity is None
+                            or generation_changed
+                            or (fast_result != "verified" and self._successful_sources == successful_before)
+                        ):
+                            self._reject_subject_reuse("page_not_verified")
+                            reused_context = False
+                            # Force fresh context even if the next page is in the same subject.
+                            self._worker_context_affinity = None
                         if (
                             self._failed_sources != failures_before
                             or self._worker_context_affinity is None
+                            or generation_changed
                         ):
                             # Session-reset fallbacks invalidate worker affinity
                             # even when a recovered course page succeeds.
@@ -1338,6 +1467,12 @@ class SeatRefreshService:
                                 fast_result == "verified"
                                 or self._successful_sources > successful_before
                             )
+                            if self.subject_session_reuse_enabled and (
+                                needed_context is None
+                                or source.url not in self._reuse_exact_source_urls
+                                or set(source.schedule_to_term.values()) != {needed_context[1]}
+                            ):
+                                healthy_session = False
                         self._flush_cache()
             except Exception as exc:  # noqa: BLE001 - keep the worker alive
                 self._worker_context_affinity = None
@@ -2703,6 +2838,18 @@ class SeatRefreshService:
         return {
             "seat_refresh_phases_last_300s": phase_summary,
             "subject_session_reuse": {
+                "guard_version": 2,
+                "same_term_only": True,
+                "max_consecutive": SEAT_REUSE_MAX_CONSECUTIVE,
+                "cooldown_seconds": SEAT_REUSE_COOLDOWN_SECONDS,
+                "consecutive_verified": self._subject_reuse_guard.streak,
+                "cooldown_remaining_seconds": round(max(0.0, self._subject_reuse_guard.blocked_until - time.monotonic()), 1),
+                "last_cooldown_reason": self._subject_reuse_guard.last_reason,
+                "cooldowns_last_300s": sum(kind == "reuse_cooldown" for _, kind, _ in self._seat_throughput_events),
+                "blocked_last_300s": {
+                    reason: sum(kind == "reuse_blocked_" + reason for _, kind, _ in self._seat_throughput_events)
+                    for reason in ("cooldown", "term", "source", "generation", "limit")
+                },
                 "enabled": self.subject_session_reuse_enabled,
                 "attempts_last_300s": sum(kind == "reuse_attempt" for _, kind, _ in self._seat_throughput_events),
                 "verified_last_300s": sum(kind == "reuse_verified" for _, kind, _ in self._seat_throughput_events),

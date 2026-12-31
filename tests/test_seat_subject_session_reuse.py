@@ -22,8 +22,9 @@ def fixture(tmp_path, monkeypatch, *, enabled=True):
     specs = [
         ("HIST 110", "HIST", "Spring 2027", "2273", "11310", "037075"),
         ("HIST 111", "HIST", "Spring 2027", "2273", "11311", "037076"),
-        ("FIN 331", "FIN", "Fall 2026", "2267", "1267", "035728"),
+        ("FIN 331", "FIN", "Spring 2027", "2273", "1267", "035728"),
         ("BIOL 350", "BIOL", "Spring 2027", "2273", "1871", "034111"),
+        ("FIN 331", "FIN", "Summer 2027", "2275", "1267", "035728"),
     ]
     sections = []
     urls = []
@@ -87,6 +88,8 @@ class FakeClient:
                 course_code=crse[0],
                 crse_id="WRONG" if self.wrong_identity else crse[1],
                 crse_offer_nbr="1",
+                detail_url=(f"{BASE}&STRM={pages.term_code}&CRSE_ID={crse[1]}"
+                            "&CRSE_OFFER_NBR=1&ACAD_CAREER=UGRD"),
             ),),
         )
 
@@ -189,3 +192,126 @@ def test_public_session_generation_counts_resets():
     client.reset_public_session()
     client.reset_public_session()
     assert client.public_session_generation == 2
+
+
+# Guarded production canary: existing fake client; no SDSU requests.
+def test_guard_refuses_cross_semester_even_with_same_course_number(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    run_worker(service, [urls[2], urls[4]], fake, monkeypatch)
+    assert fake.calls == [("FIN", True), ("FIN", True)]
+    assert metrics(service)["blocked_last_300s"]["term"] == 1
+    assert metrics(service)["attempts_last_300s"] == 0
+
+
+def test_guard_limits_consecutive_reuse(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    run_worker(service, [urls[0], urls[2], urls[3], urls[0], urls[2], urls[3]], fake, monkeypatch)
+    assert fake.calls == [("HIST", True), ("FIN", False), ("BIOL", False),
+                          ("HIST", False), ("FIN", True), ("BIOL", False)]
+    assert metrics(service)["blocked_last_300s"]["limit"] == 1
+    assert metrics(service)["verified_last_300s"] == 4
+
+
+def test_guard_rejection_cools_down_other_subjects(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    fake.wrong_identity = True
+    run_worker(service, [urls[0], urls[2], urls[3]], fake, monkeypatch)
+    assert fake.calls == [("HIST", True), ("FIN", False), ("FIN", True), ("BIOL", True)]
+    status = metrics(service)
+    assert status["cooldowns_last_300s"] == 1
+    assert status["blocked_last_300s"]["cooldown"] == 1
+    assert 0 < status["cooldown_remaining_seconds"] <= 900
+
+
+def test_guard_internal_reset_starts_cooldown(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    fake.internal_reset = True
+    run_worker(service, [urls[0], urls[2], urls[3]], fake, monkeypatch)
+    assert fake.calls == [("HIST", True), ("FIN", False), ("BIOL", True)]
+    assert metrics(service)["internal_resets_last_300s"] == 1
+    assert metrics(service)["last_cooldown_reason"] == "internal_reset"
+
+
+def test_guard_unverified_page_after_reuse_cools_down(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    run_worker(service, [urls[0], urls[2], urls[3], urls[0]], fake, monkeypatch, failures={urls[2]})
+    assert fake.calls == [("HIST", True), ("FIN", False), ("BIOL", True), ("HIST", True)]
+    assert metrics(service)["last_cooldown_reason"] == "page_not_verified"
+    assert metrics(service)["blocked_last_300s"]["cooldown"] == 1
+
+
+def test_guard_transient_does_not_add_fresh_reset(tmp_path, monkeypatch):
+    import pytest
+    from classcatalog.scraping.session import PeopleSoftTransientError
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    def transient(**kwargs):
+        fake.calls.append((kwargs["subject"], kwargs["reset_session"]))
+        raise PeopleSoftTransientError(method="GET", url=BASE, status_code=429)
+    fake.rehydrate_subject_context = transient
+    source = service._sources[urls[2]]
+    with pytest.raises(PeopleSoftTransientError):
+        service._prepare_worker_subject(fake, service._seat_source_context(source), source, can_reuse=True)
+    assert fake.calls == [("FIN", False)]
+    assert metrics(service)["last_cooldown_reason"] == "upstream_transient"
+    assert metrics(service)["fallbacks_last_300s"] == 0
+
+
+def test_guard_expiry_and_generation(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    source = service._sources[urls[2]]
+    target = service._seat_source_context(source)
+    previous = service._seat_source_context(service._sources[urls[0]])
+    assert not service._guarded_subject_reuse_allowed(fake, previous, target, source, 99)
+    assert metrics(service)["blocked_last_300s"]["generation"] == 1
+    guard = service._subject_reuse_guard
+    guard.reject("test", 100.0)
+    assert guard.blocked(999.99, same_term=True, exact_source=True, generation_matches=True) == "cooldown"
+    assert guard.blocked(1000.0, same_term=True, exact_source=True, generation_matches=True) is None
+
+
+
+def test_guard_wrong_returned_link_term_fails_closed(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    parse = fake.parse_subject_pages
+    def wrong_link(pages):
+        result = parse(pages)
+        result.courses[0].detail_url = result.courses[0].detail_url.replace("STRM=2273", "STRM=2275")
+        return result
+    fake.parse_subject_pages = wrong_link
+    run_worker(service, [urls[0], urls[2]], fake, monkeypatch)
+    assert fake.calls == [("HIST", True), ("FIN", False), ("FIN", True)]
+    assert metrics(service)["verified_last_300s"] == 0
+    assert metrics(service)["fallbacks_last_300s"] == 1
+
+
+def test_guard_ambiguous_inventory_source_is_not_reused(tmp_path, monkeypatch):
+    from dataclasses import replace
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    source = service._sources[urls[2]]
+    target = service._seat_source_context(source)
+    previous = service._seat_source_context(service._sources[urls[0]])
+    mixed = replace(source, schedule_to_term={"1267": "2273", "1268": "2275"})
+    assert not service._guarded_subject_reuse_allowed(fake, previous, target, mixed, 0)
+    assert metrics(service)["blocked_last_300s"]["source"] == 1
+    service._reuse_exact_source_urls.discard(source.url)
+    assert not service._guarded_subject_reuse_allowed(fake, previous, target, source, 0)
+    assert metrics(service)["blocked_last_300s"]["source"] == 2
+
+
+
+def test_guard_unverified_viewed_page_forces_same_subject_reset(tmp_path, monkeypatch):
+    service, urls = fixture(tmp_path, monkeypatch)
+    fake = FakeClient()
+    monkeypatch.setattr(service, "_refresh_viewed_class_fast", lambda _client, url: "unverified" if url == urls[2] else "not_applicable")
+    run_worker(service, [urls[0], urls[2], urls[2]], fake, monkeypatch)
+    assert fake.calls == [("HIST", True), ("FIN", False), ("FIN", True)]
+    assert metrics(service)["last_cooldown_reason"] == "page_not_verified"
