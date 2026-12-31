@@ -148,6 +148,7 @@ SEAT_SUBJECT_SESSION_REUSE_ENV = "CLASSCATALOG_SEAT_REUSE_SUBJECT_SESSION"
 # CLASSCATALOG_GUARDED_SUBJECT_REUSE_V2: only the optional no-reset path.
 SEAT_REUSE_MAX_CONSECUTIVE = 3
 SEAT_REUSE_COOLDOWN_SECONDS = 900.0
+SEAT_INCOMPLETE_REUSE_HINT_SECONDS = 3600.0
 
 
 class _SubjectReuseGuard:
@@ -497,6 +498,9 @@ class SeatRefreshService:
         self._seat_stage_durations: deque[tuple[float, str, float]] = deque(maxlen=2000)
         # Independent bounded ring; do not evict legacy timing samples.
         self._subject_context_diagnostics: deque[tuple[float, str, bool, float, str]] = deque(maxlen=2000)
+        # One temporary hint per observed inventory context; memory only.
+        self._incomplete_reuse_until: dict[tuple[str, str, str], float] = {}
+        self._seat_failure_costs: deque[tuple[float, str, float]] = deque(maxlen=2000)
         self._worker_context_affinity: tuple[str, str, str] | None = None
         self._routine_batch_context: tuple[str, str, str] | None = None
         self._routine_batch_count = 0
@@ -1251,6 +1255,74 @@ class SeatRefreshService:
                 return True
         return False
 
+    def _remember_incomplete_reuse_subject(self, context: tuple[str, str, str]) -> None:
+        """A temporary negative hint, never proof of missing inventory or seats."""
+        with self._lock:
+            self._incomplete_reuse_until[context] = time.monotonic() + SEAT_INCOMPLETE_REUSE_HINT_SECONDS
+
+    def _adaptive_reuse_status_locked(self) -> dict[str, object]:
+        now = time.monotonic()
+        for context, until in tuple(self._incomplete_reuse_until.items()):
+            if until <= now:
+                del self._incomplete_reuse_until[context]
+        return {
+            "schema_version": 1,
+            "hint_seconds": SEAT_INCOMPLETE_REUSE_HINT_SECONDS,
+            "active_subject_contexts": len(self._incomplete_reuse_until),
+            "skipped_last_300s": sum(kind == "reuse_blocked_incomplete_subject" for _, kind, _ in self._seat_throughput_events),
+        }
+
+    @staticmethod
+    def _failure_cost_category(exc: BaseException) -> str:
+        # Fixed categories only. Never publish exception messages or URLs.
+        if isinstance(exc, SeatUnverifiedEmptyGridError):
+            status = exc.recovery_status
+            if status in {
+                "missing_recovery_metadata", "ambiguous_source_term", "global_rate_limit",
+                "incomplete_or_wrong_subject_search", "missing_course_identity",
+                "course_offering_not_unique_or_missing", "unsafe_fresh_detail_url",
+                "fresh_detail_still_empty", "fresh_detail_not_verified", "invalid_recovered_info_url",
+                "recovery_budget_exceeded", "fresh_recovery_failed",
+            }:
+                return "empty_grid:" + status
+            return "empty_grid:other"
+        if isinstance(exc, SeatInventoryMismatchError):
+            return "inventory_mismatch"
+        if isinstance(exc, SeatRefreshRecoveryDeferredError):
+            return "recovery_deferred"
+        if isinstance(exc, PeopleSoftCircuitBreakerOpen):
+            return "upstream_circuit_breaker"
+        if isinstance(exc, PeopleSoftTransientError):
+            return "upstream_transient"
+        if isinstance(exc, CourseOptionPaginationError):
+            return "pagination_error"
+        if isinstance(exc, PeopleSoftSessionError):
+            return "session_error"
+        if isinstance(exc, ResultParseError):
+            return "parse_error"
+        return "other"
+
+    def _failure_cost_summary_locked(self) -> dict[str, object]:
+        cutoff = time.monotonic() - 300.0
+        samples = self._seat_failure_costs
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+        grouped: dict[str, list[float]] = {}
+        for _, category, duration in samples:
+            grouped.setdefault(category, []).append(duration)
+        return {
+            "schema_version": 1,
+            "window_seconds": 300,
+            "attempts": len(samples),
+            "seconds": round(sum(duration for _, _, duration in samples), 3),
+            "categories": {
+                category: {"attempts": len(rows), "seconds": round(sum(rows), 3),
+                           "avg_seconds": round(sum(rows) / len(rows), 3),
+                           "max_seconds": round(max(rows), 3)}
+                for category, rows in sorted(grouped.items())
+            },
+        }
+
     def _guarded_subject_reuse_allowed(self, client, previous_context, context,
                                        source: SeatSource, prepared_generation) -> bool:
         generation = getattr(client, "public_session_generation", None)
@@ -1264,6 +1336,13 @@ class SeatRefreshService:
             if reason is not None:
                 self._seat_throughput_events.append((time.time(), "reuse_blocked_" + reason, 0))
                 return False
+            # The global guard always takes precedence. A negative hint
+            # can only deny optional reuse, never authorize it.
+            until = self._incomplete_reuse_until.get(context, 0.0)
+            if time.monotonic() < until:
+                self._seat_throughput_events.append((time.time(), "reuse_blocked_incomplete_subject", 0))
+                return False
+            self._incomplete_reuse_until.pop(context, None)
             return True
 
     def _reject_subject_reuse(self, reason: str) -> None:
@@ -1456,6 +1535,8 @@ class SeatRefreshService:
             except Exception as exc:
                 with self._lock:
                     self._seat_throughput_events.append((time.time(), "reuse_fallback", 0))
+                if reason == "incomplete_subject_result":
+                    self._remember_incomplete_reuse_subject(context)
                 self._reject_subject_reuse("rejected_search")
                 self._record_subject_context_diagnostic("reuse_rejected", False, reuse_started, reason)
                 LOGGER.warning(
@@ -1728,6 +1809,8 @@ class SeatRefreshService:
                 self._failure_history.popitem(last=False)
             self._failed_sources += 1
             self._seat_throughput_events.append((failed_at, "failure", 0))
+            self._seat_failure_costs.append((time.monotonic(),
+                self._failure_cost_category(exc), max(0.0, duration_seconds)))
             self._last_error = f"{type(exc).__name__}: {exc}"
             self._last_refresh_duration_seconds = duration_seconds
 
@@ -2998,6 +3081,8 @@ class SeatRefreshService:
         return {
             "seat_refresh_phases_last_300s": phase_summary,
             "subject_context_diagnostics_last_300s": self._subject_context_diagnostics_locked(),
+            "adaptive_subject_reuse": self._adaptive_reuse_status_locked(),
+            "seat_failure_cost_last_300s": self._failure_cost_summary_locked(),
             "subject_session_reuse": {
                 "guard_version": 2,
                 "same_term_only": True,
