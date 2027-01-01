@@ -2273,6 +2273,7 @@ class SeatRefreshService:
                         self._seat_throughput_events.append((time.time(), "linked_modal_deferred", 0))
                     break
             term_key = source.schedule_to_term[number]
+            grid_generation = getattr(client, "public_session_generation", None) if require_course_label else None
             try:
                 tab = client.fetch_class_detail_tab_page(
                     loaded.canonical_url, number, "CA"
@@ -2361,6 +2362,85 @@ class SeatRefreshService:
                 "updated_at": refreshed_at,
                 "source_url": source.url,
             }
+
+            # Only a successful exact viewed-class modal may harvest siblings.
+            # The snapshot is from its own course GET (including any tab recovery),
+            # not a saved response or the grid from a different modal.
+            if (require_course_label and requested_only == {number}
+                    and isinstance(grid_generation, int)
+                    and getattr(client, "public_session_generation", None) == grid_generation):
+                sibling_updates, sibling_rows = self._viewed_grid_siblings(
+                    source, number, getattr(tab, "course_grid_snapshot", None), refreshed_at,
+                )
+                updates.update(sibling_updates)
+                cache_rows.update(sibling_rows)
+
+    def _viewed_grid_siblings(self, source, target, snapshot, refreshed_at):
+        """Optional local-only sibling updates; never infer a full-course success.
+
+        Require the same complete, all-direct identity proof as narrow recovery.
+        Only ordinary open/closed numeric rows, never linked or waitlist estimates.
+        The exact viewed class remains authoritative from its CA modal.
+        """
+        try:
+            if snapshot is None or source.url in self._inventory_retry_sources:
+                return {}, {}
+            identity = self._narrow_empty_identity(source.url, source)
+            if identity is None:
+                return {}, {}
+            parsed = self._parse_expected_source_page(snapshot, source)
+            if not self._narrow_empty_grid_verified(snapshot, parsed, source, identity):
+                return {}, {}
+            numbers = [str(option.class_number).strip() for option in parsed.options]
+            if len(numbers) != len(set(numbers)) or target not in numbers:
+                return {}, {}
+            # Do not accept an optional sibling when the grid already became old
+            # during the exact-class modal operation. Never extend timestamps.
+            captured = _parse_iso_timestamp(refreshed_at)
+            now = time.time()
+            if captured is None or not 0 <= now - captured <= 30:
+                return {}, {}
+            rows, updates = {}, {}
+            candidates = []
+            with self._lock:
+                for option, number in zip(parsed.options, numbers):
+                    if number == target:
+                        continue
+                    key = (source.schedule_to_term[number], number)
+                    age = _parse_iso_timestamp(self._records.get(key, {}).get("updated_at")) or 0.0
+                    if age >= now - self.stale_after_seconds:
+                        continue
+                    available, capacity, enrolled = option.open_seats, option.seat_capacity, option.seats_enrolled
+                    if (any(type(value) is not int for value in (available, capacity, enrolled))
+                            or min(available, capacity, enrolled) < 0 or capacity <= 0
+                            or available + enrolled != capacity
+                            or option.status is not (SeatStatus.OPEN if available > 0 else SeatStatus.CLOSED)
+                            or any(getattr(option, name, None) is not None
+                                   for name in ("waitlist_available", "waitlist_capacity", "waitlist_total"))):
+                        continue
+                    candidates.append((age, number, key, option))
+                # Bounded optional local work, oldest verified timestamps first.
+                for _, number, key, option in sorted(candidates, key=lambda item: item[:2])[:20]:
+                    updates[key] = {
+                        "seat_status": option.status,
+                        "seats_available": option.open_seats,
+                        "seat_capacity": option.seat_capacity,
+                        "seats_enrolled": option.seats_enrolled,
+                        "seat_updated_at": refreshed_at,
+                    }
+                    rows[key] = {
+                        "term": key[0], "schedule_number": number,
+                        "seat_status": option.status.value,
+                        "seats_available": option.open_seats,
+                        "seat_capacity": option.seat_capacity,
+                        "seats_enrolled": option.seats_enrolled,
+                        "updated_at": refreshed_at, "source_url": source.url,
+                    }
+            return updates, rows
+        except Exception:
+            # Optional evidence cannot block a valid viewed modal, change review
+            # flags or create new recovery work.
+            return {}, {}
 
     def _refresh_viewed_class_fast(
         self, client: SdsuPeopleSoftSession, source_url: str,
@@ -2456,6 +2536,8 @@ class SeatRefreshService:
             self._seat_throughput_events.append(
                 (completed, "viewed_verified", len(cache_rows))
             )
+            if len(cache_rows) > 1:
+                self._seat_throughput_events.append((completed, "viewed_grid_harvest", len(cache_rows) - 1))
             self._dirty = True
         LOGGER.warning(
             "seat_viewed_class_refresh_verified course=%s class=%s term_code=%s "
@@ -3656,6 +3738,11 @@ class SeatRefreshService:
             "linked_modal_deferred_last_300s": sum(
                 kind == "linked_modal_deferred" for _, kind, _ in self._seat_throughput_events
             ),
+            "viewed_grid_harvest": {
+                "schema_version": 1,
+                "harvests_last_300s": sum(kind == "viewed_grid_harvest" for _, kind, _ in self._seat_throughput_events),
+                "additional_sections_last_300s": sum(count for _, kind, count in self._seat_throughput_events if kind == "viewed_grid_harvest"),
+            },
             "viewed_class_verified_last_300s": sum(
                 kind == "viewed_verified" for _, kind, _ in self._seat_throughput_events
             ),

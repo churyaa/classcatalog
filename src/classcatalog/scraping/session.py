@@ -5,7 +5,7 @@ import random
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -231,6 +231,7 @@ class RawClassDetailPage:
     post_url: str
     response_url: str
     html: str
+    course_grid_snapshot: _LoadedCourseInfoPage | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +243,7 @@ class RawClassDetailTabPage:
     post_url: str
     response_url: str
     html: str
+    course_grid_snapshot: _LoadedCourseInfoPage | None = field(default=None, repr=False, compare=False)
 
 
 class SdsuPeopleSoftSession:
@@ -1888,6 +1890,7 @@ class SdsuPeopleSoftSession:
             post_url=post.action_url,
             response_url=response.url,
             html=normalize_people_soft_response(response.text),
+            course_grid_snapshot=course_info,
         )
 
     def fetch_class_number_page(
@@ -1974,6 +1977,7 @@ class SdsuPeopleSoftSession:
                 post_url=post.action_url,
                 response_url=response.url,
                 html=response_html,
+                course_grid_snapshot=getattr(class_page, "course_grid_snapshot", None),
             )
             pages.append(page)
             current_html = response_html
