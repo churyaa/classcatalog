@@ -253,7 +253,11 @@ def parse_course_info_url(html: str) -> str:
 
 
 def has_result_cap_warning(html: str) -> bool:
-    text = normalize_space(BeautifulSoup(html, "html.parser").get_text(" ", strip=True)).casefold()
+    return _has_result_cap_warning_from_soup(BeautifulSoup(html, "html.parser"))
+
+
+def _has_result_cap_warning_from_soup(soup: BeautifulSoup) -> bool:
+    text = normalize_space(soup.get_text(" ", strip=True)).casefold()
     return any(pattern in text for pattern in _CAP_PATTERNS)
 
 
@@ -422,7 +426,10 @@ def _clean_result_title(value: str, course_code: str) -> str:
 
 
 def _result_rows(html: str) -> tuple[Tag, ...]:
-    soup = BeautifulSoup(html, "html.parser")
+    return _result_rows_from_soup(BeautifulSoup(html, "html.parser"))
+
+
+def _result_rows_from_soup(soup: BeautifulSoup) -> tuple[Tag, ...]:
     rows = soup.select("li.ps_grid-row.psc_rowact")
     if not rows:
         rows = soup.select(".ps_grid-row.psc_rowact")
@@ -443,7 +450,16 @@ def parse_result_rows(
     strict_subject: bool = False,
 ) -> tuple[CourseSearchHit, ...]:
     normalized_html = normalize_people_soft_response(html)
-    rows = _result_rows(normalized_html)
+    return _parse_result_row_tags(
+        _result_rows(normalized_html), term=term, term_code=term_code,
+        base_url=base_url, expected_subject=expected_subject, strict_subject=strict_subject,
+    )
+
+
+def _parse_result_row_tags(
+    rows: tuple[Tag, ...], *, term: str, term_code: str, base_url: str,
+    expected_subject: str | None = None, strict_subject: bool = False,
+) -> tuple[CourseSearchHit, ...]:
     hits: list[CourseSearchHit] = []
     seen: set[tuple[str, str | None, str | None]] = set()
     known_subjects: Sequence[str] = SUBJECT_ABBREVIATIONS
@@ -493,6 +509,43 @@ def parse_result_rows(
             )
         )
     return tuple(hits)
+
+
+@dataclass(frozen=True, slots=True)
+class ResultPageInspection:
+    """Operation-local, read-only inspection of one result response."""
+
+    rows: tuple[Tag, ...]
+    capped: bool
+
+    @property
+    def row_count(self) -> int:
+        return len(self.rows)
+
+    def parse_courses(
+        self, *, term: str, term_code: str, base_url: str,
+        expected_subject: str | None = None, strict_subject: bool = False,
+    ) -> tuple[CourseSearchHit, ...]:
+        return _parse_result_row_tags(
+            self.rows, term=term, term_code=term_code, base_url=base_url,
+            expected_subject=expected_subject, strict_subject=strict_subject,
+        )
+
+
+def inspect_result_page(html: str) -> ResultPageInspection:
+    """Share a tree for row extraction and cap detection when inputs match.
+
+    Legacy row extraction normalizes AJAX XML; cap detection examines the raw
+    input. Preserve both semantics if normalization actually changes the text.
+    No cross-response cache, mutation, or change of HTML parser backend.
+    """
+    normalized_html = normalize_people_soft_response(html)
+    soup = BeautifulSoup(normalized_html, "html.parser")
+    cap_soup = soup if normalized_html == html else BeautifulSoup(html, "html.parser")
+    return ResultPageInspection(
+        rows=_result_rows_from_soup(soup),
+        capped=_has_result_cap_warning_from_soup(cap_soup),
+    )
 
 
 def unique_subjects(hits: Iterable[CourseSearchHit]) -> tuple[str, ...]:

@@ -79,6 +79,7 @@ from classcatalog.scraping.parser import (
     count_result_rows,
     has_no_results_message,
     has_result_cap_warning,
+    inspect_result_page,
     normalize_people_soft_response,
     parse_course_info_url,
     parse_course_option_grid_progress,
@@ -1435,10 +1436,21 @@ class SdsuPeopleSoftSession:
         return refreshed
 
     def parse_subject_pages(self, pages: RawSubjectPages) -> SubjectScrapeResult:
-        initial_count = count_result_rows(pages.initial_html)
-        filtered_count = count_result_rows(pages.filtered_html)
-        cap_initial = has_result_cap_warning(pages.initial_html)
-        cap_filtered = has_result_cap_warning(pages.filtered_html)
+        # Keep special partition/verified-absence paths on their existing logic.
+        if pages.partition_pages or pages.verified_absent:
+            initial_count = count_result_rows(pages.initial_html)
+            filtered_count = count_result_rows(pages.filtered_html)
+            cap_initial = has_result_cap_warning(pages.initial_html)
+            cap_filtered = has_result_cap_warning(pages.filtered_html)
+            filtered = None
+        else:
+            initial = inspect_result_page(pages.initial_html)
+            filtered = (initial if pages.filtered_html == pages.initial_html
+                        else inspect_result_page(pages.filtered_html))
+            initial_count = initial.row_count
+            filtered_count = filtered.row_count
+            cap_initial = initial.capped
+            cap_filtered = filtered.capped
 
         if pages.verified_absent:
             return SubjectScrapeResult(
@@ -1493,8 +1505,8 @@ class SdsuPeopleSoftSession:
             )
             complete = unresolved_partitions == 0
         else:
-            courses = parse_result_rows(
-                pages.filtered_html,
+            assert filtered is not None
+            courses = filtered.parse_courses(
                 term=pages.term,
                 term_code=pages.term_code,
                 base_url=pages.search_url,
