@@ -1462,6 +1462,7 @@ class SeatRefreshService:
                 "fresh_detail_still_empty", "fresh_detail_not_verified", "invalid_recovered_info_url",
                 "recovery_budget_exceeded", "fresh_recovery_failed",
                 "recent_subject_capped", "recent_subject_offering_not_unique_or_missing",
+                "narrow_search_not_verified", "narrow_grid_not_verified",
             }:
                 return "empty_grid:" + status
             return "empty_grid:other"
@@ -2499,6 +2500,84 @@ class SeatRefreshService:
         return {"schema_version": 1, "max_search_age_seconds": SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS,
                 "deferred_last_300s": sum(counts.values()), "reasons": counts}
 
+    @staticmethod
+    def _narrow_url_identity(url, component):
+        """Independent, exact identity from the returned public URL, not request metadata."""
+        try:
+            parts = urlparse(url)
+            if (parts.scheme != 'https' or parts.netloc != 'cmsweb.cms.sdsu.edu'
+                    or not parts.path.upper().endswith(component)):
+                return None
+            query = parse_qs(parts.query, keep_blank_values=True)
+            fields = ('STRM', 'CRSE_ID', 'CRSE_OFFER_NBR', 'ACAD_CAREER')
+            values = tuple(query.get(key, []) for key in fields)
+            if any(len(value) != 1 or not value[0] for value in values):
+                return None
+            return tuple(value[0] for value in values)
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    def _narrow_empty_identity(self, source_url, source):
+        if source_url not in self._reuse_exact_source_urls or source.url != source_url:
+            return None
+        if len(source.course_codes) != 1 or not source.schedule_to_term:
+            return None
+        code = source.course_codes[0]
+        if (not source.recovery_subject or not code.startswith(source.recovery_subject + ' ')
+                or len(code) > 32 or any(c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 &-' for c in code)):
+            return None
+        identity = self._narrow_url_identity(source.recovery_detail_url, 'SSR_CS_WRAP_FL.GBL')
+        if (identity is None or identity[0] != source.recovery_term_code
+                or set(source.schedule_to_term.values()) != {identity[0]}
+                or self._narrow_url_identity(source_url, 'SSR_CRSE_INFO_FL.GBL') != identity):
+            return None
+        return identity
+
+    def _narrow_empty_hit(self, pages, result, source, identity):
+        context = (source.recovery_term, source.recovery_term_code, source.recovery_subject)
+        if (pages.verified_absent or result.complete is not True
+                or getattr(result, 'filtered_result_cap_warning', False) is not False
+                or (pages.term, pages.term_code, pages.subject) != context
+                or (result.term, result.term_code, result.subject) != context
+                or not result.courses):
+            return None
+        if pages.exact_facet_applied is not True and any(hit.subject != context[2] for hit in result.courses):
+            return None
+        candidates = [hit for hit in result.courses
+                      if hit.course_code == source.course_codes[0]
+                      and (hit.term, hit.term_code, hit.subject) == context
+                      and str(hit.crse_id or '') == identity[1]
+                      and str(hit.crse_offer_nbr or '') == identity[2]]
+        if len(candidates) != 1:
+            return None
+        hit = candidates[0]
+        if (str(hit.acad_career or '') != identity[3]
+                or not isinstance(hit.section_count, int) or hit.section_count <= 0
+                or self._narrow_url_identity(hit.detail_url, 'SSR_CS_WRAP_FL.GBL') != identity):
+            return None
+        return hit.detail_url
+
+    def _narrow_empty_grid_verified(self, loaded, parsed, source, identity):
+        if (self._narrow_url_identity(loaded.canonical_url, 'SSR_CRSE_INFO_FL.GBL') != identity
+                or parsed.course_code != source.course_codes[0]
+                or parsed.term.strip().casefold() != source.recovery_term.casefold()
+                or parsed.term_code != identity[0] or parsed.options_complete is not True):
+            return False
+        # Require all expected physical numbers, no unexpected numbers. For this
+        # pilot also require every class to be a directly parsed option, not just
+        # a linked modal action. Never create disappearance evidence here.
+        observed = {str(option.class_number).strip() for option in parsed.options if option.class_number}
+        linked = {action.class_number for action in find_class_number_actions(loaded.html)}
+        return observed == set(source.schedule_to_term) and linked <= observed
+
+    def _narrow_empty_status_locked(self):
+        kinds = ('attempt', 'grid_verified', 'unverified')
+        return {'schema_version': 1, 'capped_only': True,
+                **{kind + '_last_300s': sum(event == 'narrow_empty_' + kind
+                                             for _, event, _ in self._seat_throughput_events)
+                   for kind in kinds}}
+
+
     def _recover_explicit_empty_grid(
         self, client: SdsuPeopleSoftSession, source_url: str, source: SeatSource,
         *, refresh_started_monotonic: float | None = None,
@@ -2537,7 +2616,10 @@ class SeatRefreshService:
                 raise unverified("global_rate_limit")
 
         precheck = self._recent_empty_grid_precheck(client, source_url, source)
-        if precheck is not None:
+        narrow_identity = (self._narrow_empty_identity(source_url, source)
+                           if precheck == "recent_subject_capped" else None)
+        narrow = narrow_identity is not None
+        if precheck is not None and not narrow:
             with self._lock:
                 self._seat_throughput_events.append((time.time(), "empty_precheck_" + precheck, 0))
             raise unverified(precheck)
@@ -2549,6 +2631,8 @@ class SeatRefreshService:
                 raise unverified("global_rate_limit")
             self._last_empty_recovery_attempt_monotonic = now
 
+        narrow_started = False
+        narrow_verified = False
         try:
             self._check_optional_seat_recovery_budget(
                 refresh_started_monotonic, "empty_grid_subject_recovery",
@@ -2556,13 +2640,21 @@ class SeatRefreshService:
             # Rehydration resets cookies/server component state, so the worker's
             # previous context must not remain a valid affinity hint.
             self._worker_context_affinity = None
+            if narrow:
+                with self._lock:
+                    self._seat_throughput_events.append((time.time(), "narrow_empty_attempt", 0))
+                narrow_started = True
+                self._recent_fresh_subject = None
             pages = self._seat_timed_call(
-                "empty_subject", lambda: client.rehydrate_subject_context(
+                "empty_narrow_subject" if narrow else "empty_subject",
+                lambda: client.rehydrate_subject_context(
                     term=source.recovery_term,
                     term_code=source.recovery_term_code,
                     subject=source.recovery_subject,
+                    **({"course_search_text": course_code, "mark_success": False} if narrow else {}),
                 ),
             )
+            narrow_generation = getattr(client, "public_session_generation", None) if narrow else None
             result = client.parse_subject_pages(pages)
             if (
                 not result.complete or result.term != source.recovery_term
@@ -2571,12 +2663,17 @@ class SeatRefreshService:
             ):
                 raise unverified("incomplete_or_wrong_subject_search")
 
-            candidates = self._empty_grid_offering_candidates(result, source)
-            if candidates is None:
-                raise unverified("missing_course_identity")
-            if len(candidates) != 1:
-                raise unverified("course_offering_not_unique_or_missing")
-            fresh_detail_url = candidates[0].detail_url
+            if narrow:
+                fresh_detail_url = self._narrow_empty_hit(pages, result, source, narrow_identity)
+                if not fresh_detail_url or not isinstance(narrow_generation, int):
+                    raise unverified("narrow_search_not_verified")
+            else:
+                candidates = self._empty_grid_offering_candidates(result, source)
+                if candidates is None:
+                    raise unverified("missing_course_identity")
+                if len(candidates) != 1:
+                    raise unverified("course_offering_not_unique_or_missing")
+                fresh_detail_url = candidates[0].detail_url
             fresh_parts = urlparse(fresh_detail_url)
             fresh_host = (fresh_parts.hostname or "").casefold()
             if not (
@@ -2589,7 +2686,8 @@ class SeatRefreshService:
                 refresh_started_monotonic, "empty_grid_detail_recovery",
             )
             detail = self._seat_timed_call(
-                "empty_detail", lambda: client.fetch_detail_pages(fresh_detail_url),
+                "empty_narrow_detail" if narrow else "empty_detail",
+                lambda: client.fetch_detail_pages(fresh_detail_url),
             )
             loaded = type(
                 "RecoveredCourseInfoPage", (),
@@ -2599,9 +2697,14 @@ class SeatRefreshService:
                     "expansion_count": detail.course_info_expansion_count,
                 },
             )()
+            if narrow and (getattr(client, "public_session_generation", None) != narrow_generation
+                           or self._narrow_url_identity(loaded.canonical_url, "SSR_CRSE_INFO_FL.GBL") != narrow_identity):
+                raise unverified("narrow_grid_not_verified")
             try:
                 parsed = self._parse_expected_source_page(loaded, source)
             except SeatInventoryMismatchError as exc:
+                if narrow:
+                    raise unverified("narrow_grid_not_verified") from exc
                 if exc.reason == "no_scheduled_classes":
                     raise unverified("fresh_detail_still_empty") from exc
                 raise
@@ -2617,6 +2720,8 @@ class SeatRefreshService:
             ):
                 raise unverified("fresh_detail_not_verified")
 
+            if narrow and not self._narrow_empty_grid_verified(loaded, parsed, source, narrow_identity):
+                raise unverified("narrow_grid_not_verified")
             if not is_course_info_url(detail.course_info_url):
                 raise unverified("invalid_recovered_info_url")
             with self._lock:
@@ -2629,6 +2734,7 @@ class SeatRefreshService:
                 course_code, term, source_url,
                 sum(str(option.class_number).strip() in expected for option in parsed.options),
             )
+            narrow_verified = narrow
             return loaded, parsed
         except SeatRefreshRecoveryDeferredError as exc:
             raise unverified("recovery_budget_exceeded") from exc
@@ -2637,6 +2743,11 @@ class SeatRefreshService:
         except Exception as exc:
             # Fail closed on PeopleSoft timeouts/parse faults; preserve seats.
             raise unverified("fresh_recovery_failed") from exc
+        finally:
+            if narrow_started:
+                with self._lock:
+                    event = "narrow_empty_grid_verified" if narrow_verified else "narrow_empty_unverified"
+                    self._seat_throughput_events.append((time.time(), event, 0))
 
     def _refresh_source(self, client: SdsuPeopleSoftSession, source_url: str) -> None:
         source = self._sources[source_url]
@@ -3336,7 +3447,7 @@ class SeatRefreshService:
         phase_names = (
             "direct", "session_reset", "bootstrap", "retry",
             "subject_recovery", "detail_recovery", "empty_subject",
-            "empty_detail", "linked_modals", "viewed_modal",
+            "empty_detail", "empty_narrow_subject", "empty_narrow_detail", "linked_modals", "viewed_modal",
         )
         phase_summary = {}
         for phase in phase_names:
@@ -3355,6 +3466,7 @@ class SeatRefreshService:
             "adaptive_subject_reuse": self._adaptive_reuse_status_locked(),
             "seat_failure_cost_last_300s": self._failure_cost_summary_locked(),
             "empty_grid_recovery_precheck": self._empty_grid_precheck_status_locked(),
+            "narrow_empty_grid_recovery": self._narrow_empty_status_locked(),
             "context_batch_selection": self._context_batch_selection_status_locked(),
             "inventory_retry_lane": self._inventory_retry_lane_status_locked(),
             "subject_session_reuse": {

@@ -1536,6 +1536,7 @@ class SdsuPeopleSoftSession:
         subject: str,
         reset_session: bool = True,
         mark_success: bool = True,
+        course_search_text: str | None = None,
     ) -> RawSubjectPages:
         """Rebuild PeopleSoft session/search state for resumed detail scraping.
 
@@ -1550,6 +1551,11 @@ class SdsuPeopleSoftSession:
         establish a fresh, valid PeopleSoft context before retrying unfinished details.
         """
 
+        # Narrow recovery is explicit and does not recurse through subject aliases.
+        if course_search_text is not None and not course_search_text.strip():
+            raise ValueError("Empty course search text")
+        search_kwargs = ({} if course_search_text is None else
+                         {"_search_text": course_search_text, "_allow_aliases": False})
         if reset_session:
             self.reset_public_session()
 
@@ -1561,6 +1567,7 @@ class SdsuPeopleSoftSession:
                     term=term,
                     term_code=term_code,
                     subject=subject,
+                    **search_kwargs,
                 )
                 if mark_success:
                     self.record_state_success()
