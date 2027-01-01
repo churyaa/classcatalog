@@ -1021,6 +1021,8 @@ class SeatRefreshService:
         self._context_followup_after = (chosen, now)
         self._routine_followup_after = None
         self._routine_followup_from_viewed = False
+        if self._proven_extra_followup_after is not None:
+            self._seat_throughput_events.append((now, "batch_extra_rejected_viewed", 0))
         self._proven_extra_followup_after = None
         self._routine_batch_context = None
         self._routine_batch_count = 0
@@ -1147,7 +1149,13 @@ class SeatRefreshService:
                 "max_proven_routine_batch": SEAT_PROVEN_ROUTINE_BATCH_MAX,
                 "proven_reorders_last_300s": sum(kind == "batch_proven_reorder" for _, kind, _ in self._seat_throughput_events),
                 "extra_followups_armed_last_300s": sum(kind == "batch_extra_armed" for _, kind, _ in self._seat_throughput_events),
-                "extra_followups_selected_last_300s": sum(kind == "batch_extra_selected" for _, kind, _ in self._seat_throughput_events)}
+                "extra_followups_selected_last_300s": sum(kind == "batch_extra_selected" for _, kind, _ in self._seat_throughput_events),
+                "extra_followup_rejections_last_300s": {
+                    reason: sum(kind == "batch_extra_rejected_" + reason for _, kind, _ in self._seat_throughput_events)
+                    for reason in ("batch_limit", "other_term_reserved", "no_preferred_pool",
+                                   "context_unavailable", "root_not_verified", "no_proven_sibling",
+                                   "global_fairness", "manual", "viewed", "saved")},
+                "extra_followup_pending": self._proven_extra_followup_after is not None}
 
     def _take_routine_context_followup_locked(self, now: float) -> str | None:
         """Consume a single pending verified Spring sibling; never chain implicitly.
@@ -1162,28 +1170,39 @@ class SeatRefreshService:
         self._routine_followup_after = None
         self._routine_followup_from_viewed = False
         self._proven_extra_followup_after = None
-        if (
-            routine_followup is None
-            or (extra and self._routine_batch_count >= SEAT_PROVEN_ROUTINE_BATCH_MAX)
-            or not self._preferred_sources
-            or (self._other_sources and self._routine_turn % 5 == 4)
-        ):
+        if routine_followup is None:
+            return None
+        def reject(reason):
+            if extra:
+                self._seat_throughput_events.append((now, "batch_extra_rejected_" + reason, 0))
+        if extra and self._routine_batch_count >= SEAT_PROVEN_ROUTINE_BATCH_MAX:
+            reject("batch_limit")
+            return None
+        if not self._preferred_sources:
+            reject("no_preferred_pool")
+            return None
+        if self._other_sources and self._routine_turn % 5 == 4:
+            reject("other_term_reserved")
             return None
         root_url, selected_at = routine_followup
         context = self._seat_source_context(self._sources[root_url])
-        if (
-            context is None
-            or context[0] != self.preferred_term
-            or context != self._worker_context_affinity
-            or self._source_last_success.get(root_url, 0.0) < selected_at
-            or (
-                self._routine_batch_context == context
-                and self._routine_batch_count >= SEAT_ROUTINE_SUBJECT_BATCH_MAX
-            )
-        ):
+        if (context is None or context[0] != self.preferred_term
+                or context != self._worker_context_affinity):
+            reject("context_unavailable")
+            return None
+        if self._source_last_success.get(root_url, 0.0) < selected_at:
+            reject("root_not_verified")
+            return None
+        if (self._routine_batch_context == context
+                and self._routine_batch_count >= SEAT_ROUTINE_SUBJECT_BATCH_MAX):
+            reject("batch_limit")
             return None
         sibling, proven = self._choose_context_followup_with_proof_locked(context, now, require_proof=extra)
-        if sibling is None or (extra and not self._extra_batch_fair_locked(sibling, now)):
+        if sibling is None:
+            reject("no_proven_sibling")
+            return None
+        if extra and not self._extra_batch_fair_locked(sibling, now):
+            reject("global_fairness")
             return None
         self._consecutive_viewed_selections = 0
         if self._routine_batch_context == context:
@@ -1217,6 +1236,8 @@ class SeatRefreshService:
                 if url in self._sources:
                     self._next_selected_was_manual = True
                     # Manual work always preempts and cancels any follow-up.
+                    if self._proven_extra_followup_after is not None:
+                        self._seat_throughput_events.append((now, "batch_extra_rejected_manual", 0))
                     self._context_followup_after = None
                     self._routine_followup_after = None
                     self._routine_followup_from_viewed = False
@@ -1319,6 +1340,8 @@ class SeatRefreshService:
                                 if chosen != oldest:
                                     self._seat_throughput_events.append((now, "batch", 0))
                     self._consecutive_viewed_selections += 1
+                    if self._proven_extra_followup_after is not None:
+                        self._seat_throughput_events.append((now, "batch_extra_rejected_saved", 0))
                     self._context_followup_after = None
                     self._routine_followup_after = None
                     self._routine_followup_from_viewed = False
@@ -1448,6 +1471,7 @@ class SeatRefreshService:
             "hint_seconds": SEAT_INCOMPLETE_REUSE_HINT_SECONDS,
             "active_subject_contexts": len(self._incomplete_reuse_until),
             "skipped_last_300s": sum(kind == "reuse_blocked_incomplete_subject" for _, kind, _ in self._seat_throughput_events),
+            "inventory_review_skipped_last_300s": sum(kind == "reuse_blocked_inventory_review" for _, kind, _ in self._seat_throughput_events),
         }
 
     @staticmethod
@@ -1515,6 +1539,12 @@ class SeatRefreshService:
             )
             if reason is not None:
                 self._seat_throughput_events.append((time.time(), "reuse_blocked_" + reason, 0))
+                return False
+            # Review sources may have stale or ambiguous inventory. Do not spend
+            # a speculative no-reset transition on one. The caller still runs
+            # its ordinary fresh preparation; no cooldown or priority changes.
+            if source.url in self._inventory_retry_sources:
+                self._seat_throughput_events.append((time.time(), "reuse_blocked_inventory_review", 0))
                 return False
             # The global guard always takes precedence. A negative hint
             # can only deny optional reuse, never authorize it.
