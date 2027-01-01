@@ -76,6 +76,10 @@ SEAT_EMPTY_GRID_RECOVERY_GLOBAL_INTERVAL_SECONDS = 120.0
 SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS = 60.0
 # Bound expensive per-section PeopleSoft modal requests on linked options.
 MAX_LINKED_SEAT_MODAL_LOOKUPS_PER_SOURCE = 4
+# A bounded share of ordinary root selections, not additional worker jobs.
+SEAT_TAIL_INTERVAL = 5
+SEAT_TAIL_AGE_SECONDS = 3 * 86400.0
+SEAT_TAIL_REVISIT_SECONDS = 1800.0
 
 class SeatRefreshRecoveryDeferredError(RuntimeError):
     """A slow failed seat fetch is deferred instead of starting more fallback calls."""
@@ -490,6 +494,9 @@ class SeatRefreshService:
         self._next_selected_was_manual = False
         self._next_selected_routine_root = False
         self._routine_root_bypassed: set[str] = set()
+        self._tail_turns: dict[tuple[str, str | None], int] = {}
+        self._tail_last_selected: dict[str, float] = {}
+        self._tail_selected_url: str | None = None
         self._cycle_seen: set[str] = set()
         self._last_full_cycle_at: float | None = None
         self._last_attempt_at: float | None = None
@@ -855,6 +862,82 @@ class SeatRefreshService:
             ),
         }
 
+    def _tail_section_keys_locked(self, url, now):
+        """Severe individual lag on a previously successful, exact source.
+
+        Missing flags and active class cooldowns are not tail-lane targets.
+        They retain their normal inventory-review and retry paths.
+        """
+        source = self._sources[url]
+        success = self._source_last_success.get(url, 0.0)
+        if (not success or not now - SEAT_TAIL_AGE_SECONDS <= success <= now - SEAT_TAIL_REVISIT_SECONDS
+                or url in self._inventory_retry_sources
+                or self._source_retry_after.get(url, 0.0) > now
+                or self._interests.get(url, 0.0) > now
+                or self._saved_interests.get(url, 0.0) > now
+                or now - max(self._source_last_attempt.get(url, 0.0),
+                             self._tail_last_selected.get(url, 0.0)) < SEAT_TAIL_REVISIT_SECONDS):
+            return ()
+        missing = self._missing_numbers_by_source.get(url, ())
+        keys = []
+        for number, term in source.schedule_to_term.items():
+            if (number in missing
+                    or self._linked_modal_retry_after.get((url, number), 0.0) > now):
+                continue
+            key = (term, number)
+            stamp = _parse_iso_timestamp(self._records.get(key, {}).get("updated_at"))
+            if stamp is None or stamp < now - SEAT_TAIL_AGE_SECONDS:
+                keys.append(key)
+        if not keys or self._narrow_empty_identity(url, source) is None:
+            return ()
+        return tuple(keys)
+
+    def _choose_tail_root_locked(self, urls, cursor_name, term, lane, best_url, now):
+        """At most one fifth of ordinary roots per pool; no priority/review theft.
+
+        The normal never-successful tier is protected. A separate in-memory
+        visit cooldown applies even if context preparation fails. A bounded
+        scan occurs only on every fifth eligible ordinary root decision.
+        """
+        if (lane is True or best_url in self._inventory_retry_sources
+                or not self._source_last_success.get(best_url, 0.0)):
+            return None
+        pool = (cursor_name, term)
+        turns = self._tail_turns.get(pool, 0) + 1
+        if turns < SEAT_TAIL_INTERVAL:
+            self._tail_turns[pool] = turns
+            return None
+        self._tail_turns[pool] = 0
+        candidates = []
+        for url in urls:
+            keys = self._tail_section_keys_locked(url, now)
+            if keys:
+                candidates.append((-len(keys), self._tail_last_selected.get(url, 0.0), url))
+        if not candidates:
+            return None
+        _, _, chosen = min(candidates)
+        self._tail_last_selected[chosen] = now
+        self._tail_selected_url = chosen
+        self._seat_throughput_events.append((now, "tail_root_selected", 0))
+        return chosen
+
+    def _record_tail_recovery_locked(self, source_url, cache_rows, updates, refreshed_at, now):
+        """Count only existing verified commits, before replacing old records."""
+        if self._tail_selected_url != source_url:
+            return
+        expected = self._sources[source_url].schedule_to_term
+        recovered = 0
+        for key, row in cache_rows.items():
+            term, number = key
+            if (expected.get(number) != term
+                    or row.get("updated_at") != refreshed_at
+                    or updates.get(key, {}).get("seat_updated_at") != refreshed_at):
+                continue
+            before = _parse_iso_timestamp(self._records.get(key, {}).get("updated_at"))
+            if before is None or before < now - SEAT_TAIL_AGE_SECONDS:
+                recovered += 1
+        self._seat_throughput_events.append((now, "tail_root_completed", recovered))
+
     def _next_ready_routine(
         self,
         urls: tuple[str, ...],
@@ -937,13 +1020,16 @@ class SeatRefreshService:
             ):
                 best_index = matching_index
 
-        if term is not None:
-            self._other_term_cursors[term] = best_index + 1
-        else:
-            setattr(self, cursor_name, best_index + 1)
-        chosen_url = urls[best_index]
+        tail = self._choose_tail_root_locked(urls, cursor_name, term, lane, urls[best_index], now)
+        if tail is None:
+            if term is not None:
+                self._other_term_cursors[term] = best_index + 1
+            else:
+                setattr(self, cursor_name, best_index + 1)
+        # Do not move the ordinary cursor on a tail substitution.
+        chosen_url = tail if tail is not None else urls[best_index]
         self._record_inventory_retry_selection_locked(chosen_url, cursor_name, term, lane, now)
-        if best_index != original_best_index:
+        if tail is None and best_index != original_best_index:
             # Selection events are not successful refresh events: report them
             # separately in the admin-only throughput telemetry.
             self._seat_throughput_events.append((time.time(), "batch", 0))
@@ -1332,6 +1418,7 @@ class SeatRefreshService:
         with self._lock:
             self._next_selected_was_manual = False
             self._next_selected_routine_root = False
+            self._tail_selected_url = None
             # Admin requests remain absolute priority, even on cooldown.
             while self._manual_queue:
                 url = self._manual_queue.popleft()
@@ -1483,8 +1570,11 @@ class SeatRefreshService:
                 self._consecutive_viewed_selections = 0
                 # Only the NEXT selection can follow this page, and only
                 # after its current attempt has succeeded. Never chain.
-                self._routine_followup_after = (selected, now)
-                self._next_selected_routine_root = True
+                # A dedicated tail slot is already an exception to ordinary age order.
+                # Do not redirect it or arm extra follow-up work.
+                tail_selected = selected == self._tail_selected_url
+                self._routine_followup_after = None if tail_selected else (selected, now)
+                self._next_selected_routine_root = not tail_selected
                 self._routine_followup_from_viewed = False
                 self._seat_throughput_events.append((now, "routine", 0))
                 return selected
@@ -2336,7 +2426,9 @@ class SeatRefreshService:
             visible_candidates = sorted(
                 (number for number in visible_targets
                  if self._linked_modal_retry_after.get((source.url, number), 0.0) <= now),
-                key=lambda number: (number not in missing, *viewed_first(number)),
+                key=(lambda number: (*viewed_first(number), number not in missing))
+                if self._tail_selected_url == source.url and not self._next_selected_was_manual
+                else (lambda number: (number not in missing, *viewed_first(number))),
             )
             hidden_candidates = sorted(
                 (number for number in expected_numbers - visible_numbers - grid_verified_numbers
@@ -3246,6 +3338,7 @@ class SeatRefreshService:
                     else:
                         self._unlisted_numbers_by_source.pop(source_url, None)
                     self._dirty = True
+                self._record_tail_recovery_locked(source_url, cache_rows, updates, refreshed_at, completed_at)
                 self._records.update(cache_rows)
                 self._update_freshness_index_locked(cache_rows)
                 self._source_last_success[source_url] = completed_at
@@ -3818,6 +3911,20 @@ class SeatRefreshService:
                 "originals_awaiting_attempt": len(self._routine_root_bypassed),
             },
             "inventory_retry_lane": self._inventory_retry_lane_status_locked(),
+            "section_aware_tail": {
+                "schema_version": 1,
+                "interval": SEAT_TAIL_INTERVAL,
+                "age_seconds": SEAT_TAIL_AGE_SECONDS,
+                "revisit_seconds": SEAT_TAIL_REVISIT_SECONDS,
+                "selected_last_300s": sum(kind == "tail_root_selected"
+                                         for _, kind, _ in self._seat_throughput_events),
+                "completed_last_300s": sum(kind == "tail_root_completed"
+                                          for _, kind, _ in self._seat_throughput_events),
+                "productive_last_300s": sum(kind == "tail_root_completed" and count > 0
+                                           for _, kind, count in self._seat_throughput_events),
+                "recovered_sections_last_300s": sum(count for _, kind, count in self._seat_throughput_events
+                                                   if kind == "tail_root_completed"),
+            },
             "subject_session_reuse": {
                 "guard_version": 2,
                 "same_term_only": True,
