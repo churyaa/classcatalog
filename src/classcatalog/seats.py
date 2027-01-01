@@ -4,10 +4,12 @@ from bisect import bisect_left, insort
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
+import tempfile
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 import time
@@ -524,7 +526,13 @@ class SeatRefreshService:
         self._freshness_cache_hits = 0
         self._freshness_cache_misses = 0
         self._freshness_last_recount_ms = 0.0
+        self._retry_checkpoint_path = self.cache_path.with_name(self.cache_path.name + ".retry-hints.json")
+        self._retry_checkpoint_keys = self._build_retry_checkpoint_keys()
+        self._retry_checkpoint_failed_at: dict[str, float] = {}
+        self._retry_checkpoint_restored = 0
+        self._retry_checkpoint_last_payload = None
         self._load_cache()
+        self._load_retry_checkpoint()
         self._apply_cached_records()
 
     def _default_session_factory(self) -> SdsuPeopleSoftSession:
@@ -828,6 +836,11 @@ class SeatRefreshService:
             "schema_version": 1,
             "interval": SEAT_INVENTORY_RETRY_LANE_INTERVAL,
             "tracked_sources": len(self._inventory_retry_sources),
+            "restored_retry_deadlines_on_startup": self._retry_checkpoint_restored,
+            "active_checkpoint_deadlines": sum(
+                self._valid_retry_checkpoint_deadline(failed, self._source_retry_after.get(url), now)
+                for url, failed in self._retry_checkpoint_failed_at.items()
+            ),
             "eligible_review_sources": sum(
                 self._source_retry_after.get(url, 0.0) <= now
                 for url in self._inventory_retry_sources
@@ -1985,6 +1998,11 @@ class SeatRefreshService:
                             SEAT_FAILURE_COOLDOWN_SECONDS * (2 ** min(streak - 1, 6)))
             next_retry = failed_at + delay
             self._source_retry_after[source_url] = next_retry
+            if (source_url in self._retry_checkpoint_keys
+                    and isinstance(exc, (SeatInventoryMismatchError, SeatUnverifiedEmptyGridError))):
+                self._retry_checkpoint_failed_at[source_url] = failed_at
+            elif self._retry_checkpoint_failed_at.pop(source_url, None) is not None:
+                self._dirty = True
             for name in self._source_term_names.get(source_url, ()):
                 self._term_failures[name] = self._term_failures.get(name, 0) + 1
             self._record_duration_locked(duration_seconds)
@@ -3051,6 +3069,8 @@ class SeatRefreshService:
                 self._update_freshness_index_locked(cache_rows)
                 self._source_last_success[source_url] = completed_at
                 self._source_retry_after.pop(source_url, None)
+                if self._retry_checkpoint_failed_at.pop(source_url, None) is not None:
+                    self._dirty = True
                 self._source_failure_streak.pop(source_url, None)
                 self._inventory_retry_sources.discard(source_url)
                 self._successful_since_start.add(source_url)
@@ -3144,6 +3164,116 @@ class SeatRefreshService:
         if self._source_last_success:
             self._last_success_at = max(self._source_last_success.values())
 
+    def _build_retry_checkpoint_keys(self) -> dict[str, str]:
+        """Bind deadlines to exact, single-offering inventory, not just a URL."""
+        groups = {}
+        for section in self.repository.sections:
+            url = section.source_url
+            if url not in self._sources:
+                continue
+            identity = tuple(str(value or "") for value in (
+                section.term, section.term_code, section.subject, section.course_code,
+                section.crse_id, section.crse_offer_nbr, section.acad_career,
+                section.schedule_number, section.section_number,
+            ))
+            groups.setdefault(url, set()).add(identity)
+        keys = {}
+        for url, rows in groups.items():
+            if not rows or any(not all(row[:8]) for row in rows):
+                continue
+            if len({row[:7] for row in rows}) != 1:
+                continue
+            payload = json.dumps([url, sorted(rows)], separators=(",", ":"), ensure_ascii=True)
+            keys[url] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return keys
+
+    @staticmethod
+    def _valid_retry_checkpoint_deadline(failed, deadline, now) -> bool:
+        # Exact existing deadline only; reject future/expired/corrupt entries.
+        return (type(failed) in (int, float) and type(deadline) in (int, float)
+                and 0 < failed <= now < deadline
+                and deadline <= failed + SEAT_INVENTORY_MISMATCH_COOLDOWN_MAX_SECONDS)
+
+    def _load_retry_checkpoint(self) -> None:
+        path = self._retry_checkpoint_path
+        try:
+            if path.is_symlink() or not path.is_file():
+                return
+            with path.open("rb") as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("retry checkpoint exceeds size limit")
+            payload = json.loads(raw)
+            if (not isinstance(payload, dict) or payload.get("schema_version") != 1
+                    or type(payload.get("schema_version")) is not int
+                    or not isinstance(payload.get("deadlines"), dict)):
+                raise ValueError("invalid retry checkpoint format")
+            entries = payload["deadlines"]
+            if len(entries) > 20000:
+                raise ValueError("retry checkpoint exceeds entry limit")
+        except (OSError, ValueError, RecursionError) as exc:
+            LOGGER.warning("seat_retry_checkpoint_read_failed error_type=%s", type(exc).__name__)
+            return
+        self._retry_checkpoint_last_payload = payload
+        now = time.time()
+        for url, key in self._retry_checkpoint_keys.items():
+            row = entries.get(key)
+            if not isinstance(row, dict):
+                continue
+            failed, deadline = row.get("failed_at"), row.get("retry_after")
+            if not self._valid_retry_checkpoint_deadline(failed, deadline, now):
+                continue
+            if self._source_last_success.get(url, 0.0) >= failed:
+                continue
+            self._source_retry_after[url] = max(self._source_retry_after.get(url, 0.0), deadline)
+            self._retry_checkpoint_failed_at[url] = failed
+            self._retry_checkpoint_restored += 1
+        # Do NOT restore success timestamps, failure streaks, failure history,
+        # inventory-review membership or missing/unlisted flags from this file.
+        LOGGER.info("seat_retry_checkpoint_loaded restored=%s", self._retry_checkpoint_restored)
+
+    def _retry_checkpoint_snapshot_locked(self) -> dict:
+        now = time.time()
+        rows = {}
+        for url, failed in self._retry_checkpoint_failed_at.items():
+            key = self._retry_checkpoint_keys.get(url)
+            deadline = self._source_retry_after.get(url)
+            if (key is not None and self._valid_retry_checkpoint_deadline(failed, deadline, now)
+                    and self._source_last_success.get(url, 0.0) < failed):
+                rows[key] = {"failed_at": failed, "retry_after": deadline}
+        return {"schema_version": 1, "deadlines": rows}
+
+    def _write_retry_checkpoint(self, payload) -> None:
+        # Best-effort separate checkpoint; never make verified seat writes fail.
+        path = self._retry_checkpoint_path
+        temporary = None
+        try:
+            if path.is_symlink():
+                raise OSError("retry checkpoint must not be a symlink")
+            if not payload["deadlines"] and not path.exists():
+                return
+            if payload == self._retry_checkpoint_last_payload and path.is_file():
+                return
+            raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            if len(raw) > 2 * 1024 * 1024 or len(payload["deadlines"]) > 20000:
+                raise OSError("retry checkpoint exceeds limits")
+            with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
+                                             prefix=".seat-retry-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+            self._retry_checkpoint_last_payload = payload
+        except OSError as exc:
+            LOGGER.warning("seat_retry_checkpoint_write_failed error_type=%s", type(exc).__name__)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("seat_retry_checkpoint_cleanup_failed")
+
     def _apply_cached_records(self) -> None:
         updates: dict[tuple[str, str], dict[str, object]] = {}
         for key, raw in self._records.items():
@@ -3172,6 +3302,7 @@ class SeatRefreshService:
                 return
             if not force and now - self._last_flush_monotonic < DEFAULT_CACHE_FLUSH_SECONDS:
                 return
+            retry_checkpoint = self._retry_checkpoint_snapshot_locked()
             records = {
                 self._cache_key(term, schedule): dict(raw)
                 for (term, schedule), raw in self._records.items()
@@ -3203,6 +3334,7 @@ class SeatRefreshService:
             temporary = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
             temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
             temporary.replace(self.cache_path)
+            self._write_retry_checkpoint(retry_checkpoint)
         except OSError as exc:
             with self._lock:
                 self._last_error = f"Seat cache write failed: {exc}"
