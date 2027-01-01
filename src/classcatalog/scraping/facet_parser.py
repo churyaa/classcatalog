@@ -180,7 +180,10 @@ def find_facet_choices(html: str, group: str) -> tuple[FacetChoice, ...]:
     a choice from the current HTML instead of retaining a numeric checkbox index.
     """
 
-    soup = BeautifulSoup(html, "html.parser")
+    return _find_facet_choices(BeautifulSoup(html, "html.parser"), group)
+
+
+def _find_facet_choices(soup: BeautifulSoup, group: str) -> tuple[FacetChoice, ...]:
     fieldset = _facet_group_fieldset(soup, group)
     if fieldset is None:
         return ()
@@ -251,16 +254,31 @@ def is_facet_choice_selected(html: str, *, group: str, label: str) -> bool:
     lookup and for a safe API that mirrors ``find_facet_choice``.
     """
 
+    return is_any_facet_choice_selected(html, group=group, labels=(label,))
+
+
+def is_any_facet_choice_selected(html: str, *, group: str, labels: tuple[str, ...]) -> bool:
+    """Read one response tree for all alternatives; never retain it across calls.
+
+    The same checkbox and breadcrumb predicates are used for each label in
+    order. No DOM mutations, cache, or reuse across PeopleSoft responses.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    choices = _find_facet_choices(soup, group)
+    return any(_is_facet_choice_selected(soup, choices, label) for label in labels)
+
+
+def _is_facet_choice_selected(
+    soup: BeautifulSoup, choices: tuple[FacetChoice, ...], label: str,
+) -> bool:
     normalized_label = normalize_space(label).casefold()
     matching_choices = [
         choice
-        for choice in find_facet_choices(html, group)
+        for choice in choices
         if normalize_space(choice.label).casefold() == normalized_label
     ]
     if any(choice.checked for choice in matching_choices):
         return True
-
-    soup = BeautifulSoup(html, "html.parser")
 
     # SDSU's Fluid page renders selected facets in a grid titled ``Selected Filters``.
     # Prefer its visible breadcrumb text because aria labels can add words such as

@@ -67,6 +67,7 @@ from classcatalog.scraping.facet_parser import (
     find_facet_choice,
     find_facet_choices,
     is_facet_choice_selected,
+    is_any_facet_choice_selected,
     find_open_classes_only_facet,
     find_subject_facet,
 )
@@ -589,13 +590,8 @@ class SdsuPeopleSoftSession:
 
     @staticmethod
     def _open_only_selected(html: str) -> bool:
-        return (
-            is_facet_choice_selected(html, group="Class Status", label="Open Classes")
-            or is_facet_choice_selected(
-                html,
-                group="Class Status",
-                label="Open Classes Only",
-            )
+        return is_any_facet_choice_selected(
+            html, group="Class Status", labels=("Open Classes", "Open Classes Only"),
         )
 
     @classmethod
