@@ -488,6 +488,8 @@ class SeatRefreshService:
         self._saved_interests: dict[str, float] = {}
         self._manual_queue: deque[str] = deque()
         self._next_selected_was_manual = False
+        self._next_selected_routine_root = False
+        self._routine_root_bypassed: set[str] = set()
         self._cycle_seen: set[str] = set()
         self._last_full_cycle_at: float | None = None
         self._last_attempt_at: float | None = None
@@ -1239,10 +1241,97 @@ class SeatRefreshService:
             self._seat_throughput_events.append((now, "batch_extra_armed", 0))
         return sibling
 
+    def _redirect_routine_root(self, client, source_url, context):
+        """One ordinary Spring root may yield its existing slot to a proven sibling.
+
+        This is a scheduling hint only. Never suppress a direct attempt permanently,
+        record a failure/success, modify retry deadlines or authorize a seat write.
+        Only a fresh, uncapped exact-subject search can supply the proof.
+        """
+        with self._lock:
+            now = time.time()
+            source = self._sources[source_url]
+            followup = self._routine_followup_after
+            if (not self._next_selected_routine_root or self._next_selected_was_manual
+                    or self._manual_queue or source_url in self._routine_root_bypassed
+                    or context is None or context[0] != self.preferred_term
+                    or source_url not in self._preferred_sources
+                    or source_url in self._inventory_retry_sources
+                    or self._interests.get(source_url, 0.0) > now
+                    or self._saved_interests.get(source_url, 0.0) > now
+                    or self._source_retry_after.get(source_url, 0.0) > now
+                    or followup is None or followup[0] != source_url
+                    or self._routine_followup_from_viewed
+                    or self._proven_extra_followup_after is not None):
+                return source_url
+            snapshot = self._recent_fresh_subject
+            if snapshot is None or snapshot[0] is not client:
+                return source_url
+            try:
+                if self._narrow_empty_identity(source_url, source) is None:
+                    return source_url
+                search = self._recent_batch_search_locked(context)
+                if search is None:
+                    return source_url
+                pages, result = search
+                if getattr(result, "filtered_result_cap_warning", None) is not False:
+                    return source_url
+                matches = self._empty_grid_offering_candidates(result, source)
+                if matches is None or len(matches) == 1:
+                    return source_url
+                def age(url):
+                    return (self._source_last_success.get(url, 0.0),
+                            self._source_last_attempt.get(url, 0.0))
+                root_age = age(source_url)
+                stale_before = now - self.stale_after_seconds
+                if root_age[0] > stale_before:
+                    return source_url
+                eligible = []
+                for url in self._sources_by_context.get(context, ()):
+                    if (url == source_url or url not in self._preferred_sources
+                            or url in self._inventory_retry_sources
+                            or self._interests.get(url, 0.0) > now
+                            or self._saved_interests.get(url, 0.0) > now
+                            or self._source_retry_after.get(url, 0.0) > now):
+                        continue
+                    candidate_age = age(url)
+                    if (candidate_age[0] > stale_before
+                            or now - candidate_age[1] < self.priority_interval_seconds
+                            or (candidate_age[0] == 0.0) != (root_age[0] == 0.0)):
+                        continue
+                    gap = (candidate_age[1] - root_age[1] if root_age[0] == 0.0
+                           else candidate_age[0] - root_age[0])
+                    if 0 <= gap <= SEAT_SUBJECT_BATCH_MAX_AGE_GAP_SECONDS:
+                        eligible.append((candidate_age, url))
+                chosen = None
+                # Limit optional CPU work and keep the global age/overtake guard.
+                for _, url in sorted(eligible)[:SEAT_SUBJECT_BATCH_MAX_OVERTAKEN_PAGES]:
+                    candidate = self._sources[url]
+                    identity = self._narrow_empty_identity(url, candidate)
+                    if identity is None or not self._batch_offering_proven_locked(search, context, url):
+                        continue
+                    hits = self._empty_grid_offering_candidates(result, candidate)
+                    if (len(hits) != 1 or str(hits[0].acad_career or "") != identity[3]
+                            or self._narrow_url_identity(hits[0].detail_url, "SSR_CS_WRAP_FL.GBL") != identity):
+                        continue
+                    if self._extra_batch_fair_locked(url, now):
+                        chosen = url
+                    break
+                if chosen is None:
+                    return source_url
+            except Exception:
+                # Optional scheduling evidence cannot prevent the original fetch.
+                return source_url
+            self._routine_root_bypassed.add(source_url)
+            self._routine_followup_after = (chosen, followup[1])
+            self._seat_throughput_events.append((now, "routine_root_redirected", 0))
+            return chosen
+
     def _next_source(self, iteration: int) -> str | None:
         now = time.time()
         with self._lock:
             self._next_selected_was_manual = False
+            self._next_selected_routine_root = False
             # Admin requests remain absolute priority, even on cooldown.
             while self._manual_queue:
                 url = self._manual_queue.popleft()
@@ -1395,6 +1484,7 @@ class SeatRefreshService:
                 # Only the NEXT selection can follow this page, and only
                 # after its current attempt has succeeded. Never chain.
                 self._routine_followup_after = (selected, now)
+                self._next_selected_routine_root = True
                 self._routine_followup_from_viewed = False
                 self._seat_throughput_events.append((now, "routine", 0))
                 return selected
@@ -1879,6 +1969,15 @@ class SeatRefreshService:
                                 "seat_subject_context_ready term=%s subject=%s reused=%s",
                                 term, subject, reused,
                             )
+                            # A fresh search may already prove a better ordinary
+                            # root in the same context. No additional scheduler turn.
+                            if not reused:
+                                source_url = self._redirect_routine_root(client, source_url, needed_context)
+                                source = self._sources[source_url]
+                        # The original remains due; once actually attempted, it may
+                        # yield at most one future slot again. No cooldown is created.
+                        with self._lock:
+                            self._routine_root_bypassed.discard(source_url)
                         failures_before = self._failed_sources
                         successful_before = self._successful_sources
                         page_started = time.monotonic()
@@ -3712,6 +3811,12 @@ class SeatRefreshService:
             "empty_grid_recovery_precheck": self._empty_grid_precheck_status_locked(),
             "narrow_empty_grid_recovery": self._narrow_empty_status_locked(),
             "context_batch_selection": self._context_batch_selection_status_locked(),
+            "routine_root_redirection": {
+                "schema_version": 1,
+                "redirects_last_300s": sum(kind == "routine_root_redirected"
+                                          for _, kind, _ in self._seat_throughput_events),
+                "originals_awaiting_attempt": len(self._routine_root_bypassed),
+            },
             "inventory_retry_lane": self._inventory_retry_lane_status_locked(),
             "subject_session_reuse": {
                 "guard_version": 2,
