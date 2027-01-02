@@ -519,6 +519,7 @@ class SeatRefreshService:
         self._incomplete_reuse_until: dict[tuple[str, str, str], float] = {}
         self._seat_failure_costs: deque[tuple[float, str, float]] = deque(maxlen=2000)
         self._recent_fresh_subject = None  # one worker-local negative hint
+        self._recent_subject_parse_cache = None
         self._worker_context_affinity: tuple[str, str, str] | None = None
         self._routine_batch_context: tuple[str, str, str] | None = None
         self._routine_batch_count = 0
@@ -1130,6 +1131,46 @@ class SeatRefreshService:
         self._seat_throughput_events.append((now, "priority", 0))
         return chosen
 
+    def _recent_subject_parse(self, snapshot):
+        """One worker-local parsed result; never used to authorize a seat write.
+
+        RawSubjectPages and SubjectScrapeResult are immutable production models.
+        Keep the original snapshot timestamp, owner and session generation.
+        Do not cache exceptions or extend the lifetime on hits.
+        """
+        if snapshot is None:
+            return None
+        client, context, generation, captured, pages = snapshot
+
+        def current():
+            return (self._recent_fresh_subject is snapshot
+                    and context == self._worker_context_affinity
+                    and isinstance(generation, int)
+                    and getattr(client, "public_session_generation", None) == generation
+                    and 0 <= time.monotonic() - captured <= SEAT_EMPTY_GRID_PRECHECK_MAX_AGE_SECONDS
+                    and (pages.term, pages.term_code, pages.subject) == context
+                    and pages.exact_facet_applied is True and not pages.verified_absent)
+
+        if not current():
+            return None
+        cached = self._recent_subject_parse_cache
+        if cached is not None and cached[0] is snapshot:
+            with self._lock:
+                self._seat_throughput_events.append((time.time(), "subject_snapshot_parse_hit", 0))
+            return cached[1]
+        started = time.monotonic()
+        try:
+            result = client.parse_subject_pages(pages)
+        finally:
+            with self._lock:
+                self._seat_throughput_events.append((time.time(), "subject_snapshot_parse_attempt", 0))
+                self._seat_stage_durations.append((time.time(), "subject_snapshot_parse", time.monotonic() - started))
+        # A slow parse may outlive the hint, or a session may have reset.
+        if (not current() or (result.term, result.term_code, result.subject) != context):
+            return None
+        self._recent_subject_parse_cache = (snapshot, result)
+        return result
+
     def _recent_batch_search_locked(self, context):
         """Local scheduling hint only; never authorize a seat or session update."""
         snapshot = self._recent_fresh_subject
@@ -1146,7 +1187,9 @@ class SeatRefreshService:
             if ((pages.term, pages.term_code, pages.subject) != context
                     or pages.exact_facet_applied is not True or pages.verified_absent):
                 return None
-            result = client.parse_subject_pages(pages)
+            result = self._recent_subject_parse(snapshot)
+            if result is None:
+                return None
             if ((result.term, result.term_code, result.subject) != context
                     or result.complete is not True):
                 return None
@@ -1881,6 +1924,7 @@ class SeatRefreshService:
         """
         term, strm, subject = context
         self._recent_fresh_subject = None
+        self._recent_subject_parse_cache = None
         preparation_started = time.monotonic()
         fresh_phase = "fresh"
         if can_reuse:
@@ -1979,6 +2023,7 @@ class SeatRefreshService:
             try:
                 with self._session_factory() as client:
                     self._recent_fresh_subject = None
+                    self._recent_subject_parse_cache = None
                     client.bootstrap()
                     active_context: tuple[str, str, str] | None = None
                     healthy_session = False
@@ -2792,7 +2837,9 @@ class SeatRefreshService:
                 return None
             if pages.exact_facet_applied is not True or pages.verified_absent:
                 return None
-            result = client.parse_subject_pages(pages)
+            result = self._recent_subject_parse(snapshot)
+            if result is None:
+                return None
             if (result.term, result.term_code, result.subject) != context:
                 return None
             # Requested term metadata alone is not independent evidence.
@@ -2966,6 +3013,7 @@ class SeatRefreshService:
                     self._seat_throughput_events.append((time.time(), "narrow_empty_attempt", 0))
                 narrow_started = True
                 self._recent_fresh_subject = None
+                self._recent_subject_parse_cache = None
             pages = self._seat_timed_call(
                 "empty_narrow_subject" if narrow else "empty_subject",
                 lambda: client.rehydrate_subject_context(
@@ -3909,6 +3957,15 @@ class SeatRefreshService:
                 "redirects_last_300s": sum(kind == "routine_root_redirected"
                                           for _, kind, _ in self._seat_throughput_events),
                 "originals_awaiting_attempt": len(self._routine_root_bypassed),
+            },
+            "recent_subject_parse_cache": {
+                "schema_version": 1,
+                "parse_attempts_last_300s": sum(kind == "subject_snapshot_parse_attempt"
+                                                for _, kind, _ in self._seat_throughput_events),
+                "cache_hits_last_300s": sum(kind == "subject_snapshot_parse_hit"
+                                             for _, kind, _ in self._seat_throughput_events),
+                "parse_seconds_last_300s": round(sum(seconds for _, stage, seconds in self._seat_stage_durations
+                                                        if stage == "subject_snapshot_parse"), 3),
             },
             "inventory_retry_lane": self._inventory_retry_lane_status_locked(),
             "section_aware_tail": {
