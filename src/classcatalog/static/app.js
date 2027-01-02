@@ -3,6 +3,7 @@ const state = {
   options: null,
   controller: null,
   debounceTimer: null,
+  courseLoadRevision: 0,
   page: 1,
   pageSize: 50,
   totalPages: 1,
@@ -20,6 +21,7 @@ const state = {
   adminEnabled: false,
   adminAuthenticated: false,
   seatPollTimer: null,
+  seatPollInFlight: false,
   seatPollSeconds: 30,
   seatStaleAfterSeconds: 1800,
   seatRefreshStatus: null,
@@ -1548,14 +1550,21 @@ async function loadSeatRefreshStatus() {
 }
 
 async function pollSeatData() {
-  await loadSeatRefreshStatus();
-  if (state.scheduleDrawerOpen) await refreshScheduleSeats();
-  if (window.location.hash === "#favorites") {
-    await refreshFavoritesSeats();
-    return;
-  }
-  if (!window.location.hash || window.location.hash === "#") {
-    await loadCourses({ page: state.page, quiet: true });
+  // One background cycle at a time; never queue overlapping periodic work.
+  if (state.seatPollInFlight) return;
+  state.seatPollInFlight = true;
+  try {
+    await loadSeatRefreshStatus();
+    if (state.scheduleDrawerOpen) await refreshScheduleSeats();
+    if (window.location.hash === "#favorites") {
+      await refreshFavoritesSeats();
+      return;
+    }
+    if (!window.location.hash || window.location.hash === "#") {
+      await loadCourses({ page: state.page, quiet: true });
+    }
+  } finally {
+    state.seatPollInFlight = false;
   }
 }
 
@@ -4061,6 +4070,7 @@ function setPaginationDisabled(disabled) {
 }
 
 function goToPage(page) {
+  if (state.debounceTimer !== null) return;
   if (page < 1 || page > state.totalPages || page === state.page) return;
   loadCourses({ page, scrollToResults: true });
 }
@@ -4326,10 +4336,13 @@ function renderActiveFilters(params) {
 }
 
 async function loadCourses({ page = 1, scrollToResults = false, quiet = false } = {}) {
-  if (quiet && state.controller) return;
+  if (quiet && (state.controller || state.debounceTimer !== null)) return;
   if (state.controller) state.controller.abort();
   const controller = new AbortController();
   state.controller = controller;
+  const revision = ++state.courseLoadRevision;
+  const ownsResult = () => state.controller === controller
+    && state.courseLoadRevision === revision && !controller.signal.aborted;
 
   const loading = document.querySelector("#loading");
   const error = document.querySelector("#error");
@@ -4341,9 +4354,11 @@ async function loadCourses({ page = 1, scrollToResults = false, quiet = false } 
   renderActiveFilters(params);
   try {
     const data = await fetchJson(`/api/classes?${params.toString()}`, { signal: controller.signal });
+    if (!ownsResult()) return;
     renderCourses(data);
     if (scrollToResults) {
       window.requestAnimationFrame(() => {
+        if (state.courseLoadRevision !== revision || controller.signal.aborted) return;
         const results = document.querySelector(".results");
         const toolbar = document.querySelector(".toolbar");
         const offset = window.matchMedia("(min-width: 761px)").matches
@@ -4354,7 +4369,7 @@ async function loadCourses({ page = 1, scrollToResults = false, quiet = false } 
       });
     }
   } catch (err) {
-    if (err?.name !== "AbortError") {
+    if (ownsResult() && err?.name !== "AbortError") {
       error.textContent = safeErrorMessage(err, "Class results are temporarily unavailable. Please try again.");
       error.hidden = false;
     }
@@ -4371,7 +4386,13 @@ async function loadCourses({ page = 1, scrollToResults = false, quiet = false } 
 
 function scheduleLoad() {
   window.clearTimeout(state.debounceTimer);
-  state.debounceTimer = window.setTimeout(() => loadCourses({ page: 1 }), 140);
+  // Invalidate the previous result immediately, not 140 ms from now.
+  state.courseLoadRevision += 1;
+  if (state.controller) state.controller.abort();
+  state.debounceTimer = window.setTimeout(() => {
+    state.debounceTimer = null;
+    void loadCourses({ page: 1 });
+  }, 140);
 }
 
 function ensureTimeResetButtons() {
